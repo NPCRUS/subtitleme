@@ -292,7 +292,7 @@ pub fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
 
 /// Removes generate-derived artifacts (audio/ASR/dialogue/glossary/refinement/preview).
 pub fn reset_generate_cache(work: str) needs { std.sys.Fs } {
-    for rel in ["asr.key".clone(), "refine.key".clone(), "vad.key".clone(), "vad.json".clone(), "audio.wav".clone(), "analysis.json".clone(), "transcript.json".clone(), "dialogue.json".clone(), "glossary.json".clone(), "refined.json".clone()] {
+    for rel in ["asr.key".clone(), "dialogue.key".clone(), "refine.key".clone(), "vad.key".clone(), "vad.json".clone(), "audio.wav".clone(), "analysis.json".clone(), "transcript.json".clone(), "dialogue.json".clone(), "glossary.json".clone(), "refined.json".clone()] {
         remove_quiet(join_path(work, rel))
     }
     for sub in ["asr".clone(), "refine".clone(), "preview".clone()] {
@@ -360,18 +360,23 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
     }
 
     let dialogue_path: str = join_path(work.clone(), "dialogue.json")
-    let cues: Vec<Cue> = match load_cues(dialogue_path.clone()) {
-        .Some(c) => c,
-        .None => {
-            log(cfg.clone(), "building cues from ${tr.tokens.len()} tokens; filtering to spoken dialogue only...")
-            let cue_analysis: AudioAnalysis = analysis.clone()
-            cue_analysis.speech = Vec.new()
-            let raw: Vec<Cue> = build_cues_from_transcript(tr.clone(), cue_analysis)
-            let pre: Vec<Cue> = prefilter_transcript_cues(raw, analysis.clone())
-            let filtered: Vec<Cue> = classify_voice_only(pre, detected.clone(), cfg.clone())?
-            save_cues(dialogue_path.clone(), filtered.clone())?
-            filtered
-        },
+    let dialogue_key_path: str = join_path(work.clone(), "dialogue.key")
+    // v2 schema: cues carry low-confidence ASR words. Old dialogue caches are rebuilt from the
+    // cached transcript/analysis (no ASR rerun needed) before refinement.
+    let dialogue_key: str = hash_text("dialogue-v2-lowasr|$detected|${cfg.llm_model}|${cfg.llm_temperature}")
+    let dialogue_valid: bool = path_exists(dialogue_path.clone()) && path_exists(dialogue_key_path.clone()) && std.text.trim(read_text_or(dialogue_key_path.clone(), "")).clone() == dialogue_key
+    let cues: Vec<Cue> = if dialogue_valid {
+        load_cues(dialogue_path.clone()) ?? fail AppError { message: "cached dialogue is unreadable; delete $work and retry" }
+    } else {
+        log(cfg.clone(), "building cues from ${tr.tokens.len()} tokens; filtering to spoken dialogue only...")
+        let cue_analysis: AudioAnalysis = analysis.clone()
+        cue_analysis.speech = Vec.new()
+        let raw: Vec<Cue> = build_cues_from_transcript(tr.clone(), cue_analysis)
+        let pre: Vec<Cue> = prefilter_transcript_cues(raw, analysis.clone())
+        let filtered: Vec<Cue> = classify_voice_only(pre, detected.clone(), cfg.clone())?
+        save_cues(dialogue_path.clone(), filtered.clone())?
+        write_text_atomic(dialogue_key_path.clone(), dialogue_key)?
+        filtered
     }
     let kept_n: u64 = count_kept(cues.clone())
     if kept_n == 0 { fail AppError { message: "no dialogue cues were produced from the audio" } }
@@ -379,7 +384,7 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
 
     // Refinement cache key: only proofreading/glossary invalidates; audio/ASR/dialogue stay cached.
     let dialogue_text: str = read_text_or(dialogue_path.clone(), "")
-    let refine_key: str = hash_text("generate-refine-v1|$detected|${cfg.llm_model}|${cfg.llm_temperature}|${cfg.no_refine}|$dialogue_text")
+    let refine_key: str = hash_text("generate-refine-v2|${REFINE_PROMPT_VERSION}|$detected|${cfg.llm_model}|${cfg.llm_temperature}|${cfg.no_refine}|$dialogue_text")
     let rkey_path: str = join_path(work.clone(), "refine.key")
     let mut_rebuild_refine: bool = cfg.refresh_refine
     if path_exists(rkey_path.clone()) && !cfg.refresh_refine {
@@ -418,10 +423,30 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
                 let rr: RefineResult = refine_source_cues(cues.clone(), glossary_json, detected.clone(), cfg.clone(), join_path(work.clone(), "refine"))?
                 if rr.fallback_chunks > 0 { log(cfg.clone(), "warning: ${rr.fallback_chunks} refinement chunk(s) fell back to original ASR text") }
                 log(cfg.clone(), "source proofreading complete (${rr.refined_chunks} chunks, ${rr.fallback_chunks} fallbacks)")
+                if rr.focused_reviewed > 0 {
+                    log(cfg.clone(), "focused low-confidence review: ${rr.focused_reviewed} cue(s), ${rr.focused_changes} changed")
+                }
                 let out_cues: Vec<Cue> = rr.cues
                 save_cues(refined_path.clone(), out_cues.clone())?
                 out_cues
             },
+        }
+    }
+
+    // QA: surface low-confidence ASR words that proofreading left unchanged for human spot-checking.
+    let low_total: u64 = low_confidence_total(refined.clone())
+    let unresolved: Vec<UnresolvedLow> = unresolved_low_confidence(refined.clone())
+    if low_total > 0 {
+        log(cfg.clone(), "qa: low-confidence ASR words: $low_total total, ${low_total - unresolved.len()} changed by refinement, ${unresolved.len()} kept unchanged")
+        let shown: u64 = 0
+        for u in unresolved.clone() {
+            if shown < 12u64 {
+                log(cfg.clone(), "qa warning: low-confidence ASR word kept at ${format_mmss(u.start_ms)} (cue ${u.cue_id}): \"${u.word}\" p=${u.prob} — check before translating")
+                shown += 1
+            }
+        }
+        if unresolved.len() > shown {
+            log(cfg.clone(), "qa: ${unresolved.len() - shown} more unchanged low-confidence words (use generate --dry-run report.html or refined.json to inspect)")
         }
     }
 

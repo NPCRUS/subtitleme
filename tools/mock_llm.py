@@ -31,8 +31,14 @@ def handle_chat(body):
     if "dialogue classifier" in system:
         return response(json.dumps({"drop": []}))
 
+    if "low-confidence speech-recognition word" in system:
+        m = re.search(r"Cue to review:\n(.*?)\n\nLow-confidence ASR word: «(.*?)»", user, re.S)
+        cue = m.group(1).strip() if m else ""
+        word = m.group(2).strip() if m else ""
+        return response(json.dumps({"best": word, "text": cue, "reason": "mock keeps the word"}, ensure_ascii=False))
+
     if "subtitle proofreader" in system:
-        m = re.search(r"Proofread these cues \(JSON array of \{id, text\}\):\n(.*)", user, re.S)
+        m = re.search(r"Proofread these cues \(JSON array (?:with id, text, optional low_confidence|of \{id, text\})\):\n(.*)", user, re.S)
         items = []
         if m:
             try:

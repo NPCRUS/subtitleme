@@ -1,5 +1,8 @@
 namespace subtitleme
 
+/// Whisper token probabilities below this threshold mark a word as a probable mishearing.
+pub const LOW_ASR_PROB: f64 = 0.55
+
 pub fn has_word_chars(s: str) -> bool {
     for c in s.chars() {
         if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 0x80 && c != 0x2018 && c != 0x2019 && c != 0x201C && c != 0x201D && c != 0x2026 && c != 0x2014 && c != 0x2013 && !(c >= 0x2669 && c <= 0x266F)) {
@@ -46,6 +49,10 @@ pub fn build_cues_from_transcript(tr: Transcript, analysis: AudioAnalysis) -> Ve
     let cur_speaker: str = "".clone()
     let cur_tok_count: u64 = 0
     let next_id: u64 = 1
+    let cur_word: str = "".clone()
+    let cur_word_p: f64 = 1.0
+    let cur_word_has: bool = false
+    let cur_low: Vec<LowAsrWord> = Vec.new()
 
     if tr.tokens.len() > 0 {
         for tok in tr.tokens {
@@ -66,12 +73,37 @@ pub fn build_cues_from_transcript(tr: Transcript, analysis: AudioAnalysis) -> Ve
                 let speaker_changed: bool = word_start && cur_speaker.len() > 0 && tok_spk.len() > 0 && tok_spk != cur_speaker && duration > 800
                 let split: bool = (word_start && ((ended && (gap > 400 || duration > 1500 || width >= 20)) || gap > 1200 || duration > 6500 || width >= 76)) || speaker_changed || width >= 88
                 if split {
-                    flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out)
+                    record_low_word(mut cur_low, cur_word.clone(), cur_word_p, cur_word_has)
+                    cur_word.clear()
+                    cur_word_p = 1.0
+                    cur_word_has = false
+                    flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out, cur_low.clone())
+                    cur_low.clear()
                     cur_text.clear()
                     cur_tok_count = 0
                     cur_start = 0
                     cur_end = 0
                 }
+            }
+            // Track word-level ASR confidence (subword tokens join until whitespace/punctuation).
+            let tok_has_word: bool = has_word_chars(clean_tok.clone())
+            let tok_starts_space: bool = clean_tok.starts_with(" ")
+            if tok_has_word {
+                if tok_starts_space || !cur_word_has {
+                    record_low_word(mut cur_low, cur_word.clone(), cur_word_p, cur_word_has)
+                    cur_word.clear()
+                    cur_word.push(std.text.trim(clean_tok.clone()))
+                    cur_word_p = tok.p
+                    cur_word_has = true
+                } else {
+                    cur_word.push(clean_tok.clone())
+                    if tok.p < cur_word_p { cur_word_p = tok.p }
+                }
+            } else {
+                record_low_word(mut cur_low, cur_word.clone(), cur_word_p, cur_word_has)
+                cur_word.clear()
+                cur_word_p = 1.0
+                cur_word_has = false
             }
             let add: str = if cur_tok_count == 0 { std.text.trim_start(clean_tok).clone() } else { clean_tok.clone() }
             cur_text.push(add)
@@ -83,7 +115,8 @@ pub fn build_cues_from_transcript(tr: Transcript, analysis: AudioAnalysis) -> Ve
             cur_tok_count += 1
         }
         if cur_tok_count > 0 {
-            flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out)
+            record_low_word(mut cur_low, cur_word.clone(), cur_word_p, cur_word_has)
+            flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out, cur_low.clone())
         }
     } else {
         // Segment fallback when no token timestamps are available.
@@ -116,6 +149,7 @@ pub fn merge_dangling_cues(cues: Vec<Cue>) -> Vec<Cue> {
             if prev_w + add_w <= 88 && merged_dur <= 9000 {
                 out[i].source.push(" ")
                 out[i].source.push(txt)
+                for lw in c.low_asr.clone() { out[i].low_asr.push(lw.clone()) }
                 if c.end_ms > out[i].end_ms { out[i].end_ms = c.end_ms }
             } else {
                 out.push(c.clone())
@@ -138,13 +172,21 @@ priv fn starts_mid_sentence(t: str) -> bool {
     false
 }
 
-priv fn flush_b1_cue(text: str, start_ms: u64, end_ms: u64, speaker_hint: str, analysis: AudioAnalysis, mut next_id: u64, mut out: Vec<Cue>) {
+priv fn record_low_word(mut low: Vec<LowAsrWord>, word: str, min_p: f64, has: bool) {
+    let t: str = std.text.trim(word).clone()
+    if has && has_word_chars(t.clone()) && min_p < LOW_ASR_PROB {
+        low.push(LowAsrWord { text: t, prob: min_p })
+    }
+}
+
+priv fn flush_b1_cue(text: str, start_ms: u64, end_ms: u64, speaker_hint: str, analysis: AudioAnalysis, mut next_id: u64, mut out: Vec<Cue>, low: Vec<LowAsrWord>) {
     let txt: str = collapse_spaces(strip_markup(text))
     if !has_word_chars(txt) { return }
     let mut_end: u64 = if end_ms > start_ms + 300 { end_ms } else { start_ms + 900 }
     let spk: str = if speaker_hint.len() > 0 { speaker_hint.clone() } else { dominant_speaker(analysis, start_ms, mut_end) ?? "UNKNOWN".clone() }
     let c: Cue = new_cue(next_id, start_ms, mut_end, txt)
     c.speaker = spk
+    c.low_asr = low.clone()
     out.push(c)
     next_id += 1
 }

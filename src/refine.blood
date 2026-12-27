@@ -1,6 +1,6 @@
 namespace subtitleme
 
-pub const REFINE_PROMPT_VERSION: str = "refine-v1"
+pub const REFINE_PROMPT_VERSION: str = "refine-v2"
 
 @derive(std.Json)
 pub struct RefinedItem {
@@ -14,15 +14,24 @@ pub struct RefinementDoc {
 }
 
 @derive(std.Json)
+struct RefineLow {
+    text: str,
+    prob: f64,
+}
+
+@derive(std.Json)
 struct RefineInput {
     id: u64,
     text: str,
+    low_confidence: Vec<RefineLow>,
 }
 
 pub struct RefineResult {
     pub cues: Vec<Cue>,
     pub fallback_chunks: u64,
     pub refined_chunks: u64,
+    pub focused_reviewed: u64,
+    pub focused_changes: u64,
 }
 
 struct RefineOutcome {
@@ -35,13 +44,13 @@ pub fn refine_system_prompt(source_lang: str) -> str {
     let p: str = std.text.with_capacity(2048)
     p.push("You are an expert ")
     p.push(lang)
-    p.push(" subtitle proofreader. You receive a source-language glossary JSON, neighbouring cues for context only, and a JSON array of cues to proofread: [{\"id\":<cue id>,\"text\":\"<ASR text>\"}].\n\nReturn ONE JSON object and nothing else: {\"refined\":[{\"id\":<cue id>,\"text\":\"<corrected source text>\"}]}\n\nRules:\n- Fix ONLY clear speech-recognition errors: misheard words, homophones, wrong proper names (use the glossary spelling), punctuation, capitalization, agreement/grammar, and obviously dropped or duplicated particles. If a cue is already correct, return it unchanged.\n- Use the glossary and neighbouring cues for names, terms and consistency. Restore natural spoken ")
+    p.push(" subtitle proofreader. You receive a source-language glossary JSON, neighbouring cues for context only, and a JSON array of cues to proofread: [{\"id\":<cue id>,\"text\":\"<ASR text>\",\"low_confidence\":[{\"text\":\"<word>\",\"prob\":<0..1>}]}]. The optional `low_confidence` list names words whose speech-recognition token probability was low: treat these as probable mishearings and re-examine them carefully.\n\nReturn ONE JSON object and nothing else: {\"refined\":[{\"id\":<cue id>,\"text\":\"<corrected source text>\"}]}\n\nRules:\n- Fix ONLY clear speech-recognition errors: misheard words, homophones, wrong proper names (use the glossary spelling), punctuation, capitalization, agreement/grammar, and obviously dropped or duplicated particles. If a cue is already correct, return it unchanged.\n- For each word listed in `low_confidence`: re-read the surrounding dialogue and think of sound-alike words and common colloquial set phrases/idioms that fit the speaker and situation. Replace it only if a specific alternative is strongly supported by context and natural spoken usage; do not swap it for an unrelated word just because the original is uncertain. If the original already fits best, keep it. Do not touch words that are not listed unless they are clear ASR errors by the first rule.\n- Use the glossary and neighbouring cues for names, terms and consistency. Restore natural spoken ")
     p.push(lang)
     p.push(" while keeping the original meaning, register, politeness, humor, character voice and dash-led dialogue structure.\n- Do NOT translate, summarize, censor, simplify, or add commentary/speaker names. Do NOT merge, split, reorder, omit or add cues. Do not change timings. Return every requested id exactly once.\n- Return `text` on one line unless the source cue has dash-led dialogue lines; in that case keep the same dash-led line structure. Output valid JSON only.\n")
     p
 }
 
-fn refine_user_prompt(chunk: Vec<Cue>, before: Vec<Cue>, after: Vec<Cue>, glossary_json: str, source_lang: str) -> str {
+pub fn refine_user_prompt(chunk: Vec<Cue>, before: Vec<Cue>, after: Vec<Cue>, glossary_json: str, source_lang: str) -> str {
     let u: str = std.text.with_capacity(chunk.len() * 140 + glossary_json.len + 2048)
     u.push("Source language: ")
     if source_lang.len() == 0 || source_lang == "und" { u.push("auto-detect from the subtitle text") } else { u.push(lang_display(source_lang)); u.push(" ($source_lang)") }
@@ -69,10 +78,14 @@ fn refine_user_prompt(chunk: Vec<Cue>, before: Vec<Cue>, after: Vec<Cue>, glossa
     }
     let inputs: Vec<RefineInput> = Vec.new()
     for c in chunk {
-        inputs.push(RefineInput { id: c.id, text: c.source.clone() })
+        let lows: Vec<RefineLow> = Vec.new()
+        for lw in c.low_asr.clone() {
+            lows.push(RefineLow { text: lw.text.clone(), prob: lw.prob })
+        }
+        inputs.push(RefineInput { id: c.id, text: c.source.clone(), low_confidence: lows })
     }
     let js: str = std.json.encode<Vec<RefineInput>>(inputs)
-    u.push("\nProofread these cues (JSON array of {id, text}):\n")
+    u.push("\nProofread these cues (JSON array with id, text, optional low_confidence):\n")
     u.push(js)
     u.push("\n")
     u
@@ -291,7 +304,52 @@ pub fn refine_source_cues(cues: Vec<Cue>, glossary_json: str, source_lang: str, 
         }
         result.push(nc)
     }
-    RefineResult { cues: result, fallback_chunks: fallbacks, refined_chunks }
+
+    // Focused review for low-confidence words in short colloquial slots after «давай/давайте».
+    // These short imperative/exclamatory continuations are frequently misheard; give each such
+    // cue its own focused pass (without the ASR-derived glossary) so the model recalls common
+    // colloquial expressions before deciding.
+    let kept_after: Vec<Cue> = Vec.new()
+    for c in result.clone() { if c.keep { kept_after.push(c.clone()) } }
+    let focus_dir: str = join_path(cache_dir.clone(), "focus")
+    ensure_dir(focus_dir.clone())?
+    let focused_kept: Vec<Cue> = Vec.new()
+    let focused_reviewed: u64 = 0
+    let focused_changes: u64 = 0
+    for i in 0..kept_after.len() {
+        let c: Cue = kept_after[i].clone()
+        let target_opt: Option<LowAsrWord> = focused_target(c.clone())
+        match target_opt {
+            .Some(lw) => {
+                let bstart: u64 = if i > 3 { i - 3 } else { 0 }
+                let before: Vec<Cue> = kept_after.slice(bstart, i)
+                let aend: u64 = if i + 5 < kept_after.len() { i + 5 } else { kept_after.len() }
+                let after: Vec<Cue> = kept_after.slice(i + 1, aend)
+                focused_reviewed += 1
+                let old_text: str = c.source.clone()
+                let new_text: str = review_focused_cue(c.clone(), lw, before, after, source_lang.clone(), cfg.clone(), focus_dir.clone())
+                if new_text != old_text {
+                    let nc: Cue = c.clone()
+                    nc.source = new_text
+                    focused_kept.push(nc)
+                    focused_changes += 1
+                } else {
+                    focused_kept.push(c)
+                }
+            },
+            .None => focused_kept.push(c),
+        }
+    }
+    let result2: Vec<Cue> = Vec.new()
+    for c in result {
+        if !c.keep { result2.push(c.clone()); continue }
+        let nc: Cue = c.clone()
+        for k in focused_kept.clone() {
+            if k.id == c.id { nc.source = k.source.clone(); break }
+        }
+        result2.push(nc)
+    }
+    RefineResult { cues: result2, fallback_chunks: fallbacks, refined_chunks, focused_reviewed, focused_changes }
 }
 
 fn lookup_refined(items: Vec<RefinedItem>, id: u64) -> str {
@@ -299,4 +357,260 @@ fn lookup_refined(items: Vec<RefinedItem>, id: u64) -> str {
         if it.id == id { return it.text.clone() }
     }
     "".clone()
+}
+
+
+pub struct UnresolvedLow {
+    pub cue_id: u64,
+    pub start_ms: u64,
+    pub word: str,
+    pub prob: f64,
+}
+
+fn norm_low_word(raw: str) -> str {
+    let out: str = std.text.with_capacity(raw.len() + 4)
+    for c0 in raw.chars() {
+        let c: u32 = if c0 >= 0x410 && c0 <= 0x42F { c0 + 32 } else if c0 == 0x401 { 0x451 } else if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 }
+        let keep: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 0x430 && c <= 0x44F) || c == 0x451 ||
+            (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0xAC00 && c <= 0xD7A3)
+        if keep { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// Low-confidence ASR words still present verbatim in the refined subtitle text (unchanged by
+/// proofreading). These are the lines a human should spot-check before trusting the translation.
+pub fn unresolved_low_confidence(cues: Vec<Cue>) -> Vec<UnresolvedLow> {
+    let out: Vec<UnresolvedLow> = Vec.new()
+    for c in cues {
+        if !c.keep { continue }
+        let src_norm: str = norm_low_word(c.source.clone())
+        for lw in c.low_asr.clone() {
+            let w: str = norm_low_word(lw.text.clone())
+            if w.len() > 0 && src_norm.contains(w.clone()) {
+                out.push(UnresolvedLow { cue_id: c.id, start_ms: c.start_ms, word: lw.text.clone(), prob: lw.prob })
+            }
+        }
+    }
+    out
+}
+
+pub fn low_confidence_total(cues: Vec<Cue>) -> u64 {
+    let n: u64 = 0
+    for c in cues { if c.keep { n += c.low_asr.len() } }
+    n
+}
+
+// ---------- focused low-confidence review ----------
+
+pub const FOCUS_PROMPT_VERSION: str = "focus-v2"
+/// Focused colloquial-slot review only applies to strongly uncertain words.
+pub const FOCUS_MAX_PROB: f64 = 0.40
+
+fn lower_token_char(c0: u32) -> u32 {
+    if c0 >= 0x410 && c0 <= 0x42F { c0 + 32 } else if c0 == 0x401 { 0x451 } else if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 }
+}
+
+fn is_token_char(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 0x430 && c <= 0x44F) || c == 0x451 ||
+        (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0xAC00 && c <= 0xD7A3)
+}
+
+/// Lowercased word tokens, punctuation and whitespace stripped.
+pub fn word_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur: str = std.text.with_capacity(24)
+    for c0 in raw.chars() {
+        let c: u32 = lower_token_char(c0)
+        if is_token_char(c) {
+            std.text.push_scalar(mut cur, c)
+        } else if cur.len() > 0 {
+            out.push(cur.clone())
+            cur.clear()
+        }
+    }
+    if cur.len() > 0 { out.push(cur) }
+    out
+}
+
+fn starts_upper(raw: str) -> bool {
+    let upper: bool = false
+    let seen: bool = false
+    for c0 in raw.chars() {
+        if !seen {
+            seen = true
+            if (c0 >= 0x410 && c0 <= 0x42F) || c0 == 0x401 || (c0 >= 65 && c0 <= 90) { upper = true }
+        }
+    }
+    upper
+}
+
+/// Picks the low-confidence word to focus-review, if the cue has a strongly uncertain lowercase
+/// word immediately after «давай/давайте» (a common slot for short misheard colloquial imperatives).
+pub fn focused_target(cue: Cue) -> Option<LowAsrWord> {
+    if cue.source.contains("\n") { return .None }
+    let toks: Vec<str> = word_tokens(cue.source.clone())
+    for lw in cue.low_asr.clone() {
+        if lw.prob > FOCUS_MAX_PROB { continue }
+        if starts_upper(lw.text.clone()) { continue }
+        let wt: Vec<str> = word_tokens(lw.text.clone())
+        if wt.len() != 1 { continue }
+        let w: str = wt[0].clone()
+        for i in 1..toks.len() {
+            if toks[i] == w && (toks[i - 1] == "давай" || toks[i - 1] == "давайте") {
+                return .Some(lw.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn focused_system_prompt(source_lang: str) -> str {
+    let lang: str = if source_lang.len() == 0 || source_lang == "und" { "the source language".clone() } else { lang_display(source_lang) }
+    let p: str = std.text.with_capacity(2048)
+    p.push("You are a native ")
+    p.push(lang)
+    p.push(" subtitle editor repairing a low-confidence speech-recognition word. The recognizer marked one word as uncertain, so the written word may be a mishearing; any source glossary was built from that same raw ASR text, so do not rely on any glossary claim about this word.\n\nWork in two steps:\n1) Independently of the ASR reading, recall common colloquial Russian one-word imperative/exclamatory expressions that naturally follow «давай, ...» as encouragement/cheering in informal speech (including slangy idioms and fixed phrases; think broadly).\n2) Compare those expressions with the low-confidence ASR word. Choose the one that is BOTH idiomatic in the line/situation AND phonetically plausible as what the recognizer misheard. Require close sound similarity: same syllable count (one-syllable for one-syllable), the same stressed vowel, and similar final sound/consonant cluster; reject words whose syllable count or ending differs noticeably. Do not keep the ASR word merely because it is grammatical; only keep it if it is genuinely the most natural idiom here. Be skeptical of a transitive imperative whose object is not present, or a word whose meaning requires an invented slang sense.\nReturn JSON {\"best\":\"...\",\"text\":\"...\",\"reason\":\"short\"}.\n")
+    p
+}
+
+pub fn focused_user_prompt(cue: Cue, before: Vec<Cue>, after: Vec<Cue>, flagged: LowAsrWord, source_lang: str) -> str {
+    let u: str = std.text.with_capacity(1024)
+    u.push("Source language: ")
+    if source_lang.len() == 0 || source_lang == "und" { u.push("auto-detect from the subtitle text") } else { u.push(lang_display(source_lang)) }
+    u.push("\n\n")
+    if before.len() > 0 {
+        u.push("Previous cues (context only):\n")
+        for c in before {
+            u.push("- ")
+            u.push(c.source)
+            u.push("\n")
+        }
+        u.push("\n")
+    }
+    u.push("Cue to review:\n")
+    u.push(cue.source)
+    u.push("\n\nLow-confidence ASR word: «")
+    u.push(flagged.text)
+    u.push("» (prob ${flagged.prob}).\n")
+    if after.len() > 0 {
+        u.push("\nNext cues (context only):\n")
+        for c in after {
+            u.push("- ")
+            u.push(c.source)
+            u.push("\n")
+        }
+    }
+    u
+}
+
+pub struct FocusedReply {
+    pub ok: bool,
+    pub best: str,
+    pub text: str,
+}
+
+@derive(std.Json)
+struct FocusedCacheDoc {
+    best: str,
+    text: str,
+}
+
+pub fn parse_focused_reply(raw: str) -> FocusedReply {
+    let js: str = match extract_json_block(raw) {
+        .Some(v) => v,
+        .None => return FocusedReply { ok: false, best: "", text: "" },
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(js)
+    let best_opt: Option<str> = try { c.opt_str("best")? } catch { _ => .None }
+    let text_opt: Option<str> = try { c.opt_str("text")? } catch { _ => .None }
+    match (best_opt, text_opt) {
+        (.Some(b), .Some(t)) => {
+            let bt: str = std.text.trim(b).clone()
+            let tt: str = std.text.trim(t).clone()
+            if bt.len() > 0 && tt.len() > 0 {
+                FocusedReply { ok: true, best: bt, text: tt }
+            } else {
+                FocusedReply { ok: false, best: "", text: "" }
+            }
+        },
+        _ => FocusedReply { ok: false, best: "", text: "" },
+    }
+}
+
+/// Accepts a focused review only when it changes exactly the one flagged word (same number/order
+/// of words, same punctuation position) and the replacement matches `best`. Otherwise keeps the
+/// original cue. This prevents a focused model call from rewriting or dropping neighbouring text.
+pub fn validate_focused_reply(original: str, flagged_word: str, reply: FocusedReply) -> str {
+    if !reply.ok { return original.clone() }
+    let orig_toks: Vec<str> = word_tokens(original.clone())
+    let new_text: str = collapse_spaces(reply.text.clone())
+    let new_toks: Vec<str> = word_tokens(new_text.clone())
+    let flag_toks: Vec<str> = word_tokens(flagged_word.clone())
+    let best_toks: Vec<str> = word_tokens(reply.best.clone())
+    if flag_toks.len() != 1 || best_toks.len() != 1 { return original.clone() }
+    if orig_toks.len() == 0 || orig_toks.len() != new_toks.len() { return original.clone() }
+    let fw: str = flag_toks[0].clone()
+    let bw: str = best_toks[0].clone()
+    if fw == bw { return original.clone() }
+    let hit_count: u64 = 0
+    let hit_idx: u64 = 0
+    for i in 0..orig_toks.len() {
+        if orig_toks[i] == fw {
+            hit_count += 1
+            hit_idx = i
+        }
+    }
+    if hit_count != 1 { return original.clone() }
+    for i in 0..orig_toks.len() {
+        if i == hit_idx {
+            if new_toks[i] != bw { return original.clone() }
+        } else if new_toks[i] != orig_toks[i] {
+            return original.clone()
+        }
+    }
+    new_text
+}
+
+fn load_focused_cache(path: str) -> Option<FocusedReply> needs { std.sys.Fs } {
+    let text: str = read_text_opt(path) ?? return .None
+    let doc: FocusedCacheDoc = try { std.json.decode<FocusedCacheDoc>(text)? } catch { _ => return .None }
+    .Some(FocusedReply { ok: true, best: doc.best, text: doc.text })
+}
+
+fn save_focused_cache(path: str, r: FocusedReply) -> () needs { std.sys.Fs } {
+    let doc: FocusedCacheDoc = FocusedCacheDoc { best: r.best.clone(), text: r.text.clone() }
+    try { std.sys.Fs.write_atomic(path, std.json.encode_pretty<FocusedCacheDoc>(doc))? } catch { _ => () }
+}
+
+fn review_focused_cue(cue: Cue, flagged: LowAsrWord, before: Vec<Cue>, after: Vec<Cue>,
+                      source_lang: str, cfg: Config, focus_dir: str) -> str needs { LlmBackend, std.sys.Fs } {
+    let system: str = focused_system_prompt(source_lang.clone())
+    let user: str = focused_user_prompt(cue.clone(), before, after, flagged.clone(), source_lang)
+    // Focused repair is a narrow, factual decision: run it deterministically at temperature 0.
+    let key: str = hash_text("$FOCUS_PROMPT_VERSION|${cfg.llm_model}|temp=0|$system|$user")
+    let cache_path: str = join_path(focus_dir, "$key.json")
+    let reply: FocusedReply = match load_focused_cache(cache_path.clone()) {
+        .Some(r) => r,
+        .None => {
+            let msgs: Vec<ChatMessage> = Vec.new()
+            msgs.push(system_msg(system))
+            msgs.push(user_msg(user))
+            let req: ChatRequest = ChatRequest { messages: msgs, temperature: 0.0, max_tokens: cfg.llm_max_tokens, json_mode: cfg.llm_json_mode }
+            let resp_opt: Option<ChatResponse> = try { .Some(LlmBackend.complete(req)?) } catch { _ => .None }
+            match resp_opt {
+                .Some(resp) => {
+                    if resp.finish_reason == "length" {
+                        FocusedReply { ok: false, best: "", text: "" }
+                    } else {
+                        let r: FocusedReply = parse_focused_reply(resp.content)
+                        if r.ok { save_focused_cache(cache_path, r.clone()) }
+                        r
+                    }
+                },
+                .None => FocusedReply { ok: false, best: "", text: "" },
+            }
+        },
+    }
+    validate_focused_reply(cue.source.clone(), flagged.text.clone(), reply)
 }

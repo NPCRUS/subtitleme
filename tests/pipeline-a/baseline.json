@@ -6,28 +6,28 @@
         "required_total": 7,
         "forbidden_hits": 0,
         "cues": 15,
-        "wall_s": 17.0
+        "wall_s": 20.92
       },
       "zhgi-low-confidence": {
-        "required_found": 3,
+        "required_found": 4,
         "required_total": 4,
         "forbidden_hits": 0,
         "cues": 6,
-        "wall_s": 10.62
+        "wall_s": 14.9
       },
       "credits-song-end": {
         "required_found": 0,
         "required_total": 0,
         "forbidden_hits": 0,
         "cues": 0,
-        "wall_s": 9.68
+        "wall_s": 12.03
       },
       "opening-credits": {
         "required_found": 2,
         "required_total": 2,
         "forbidden_hits": 0,
         "cues": 5,
-        "wall_s": 8.59
+        "wall_s": 10.62
       }
     },
     "mock": {
@@ -36,21 +36,21 @@
         "required_total": 7,
         "forbidden_hits": 0,
         "cues": 15,
-        "wall_s": 9.51
+        "wall_s": 13.47
       },
       "zhgi-low-confidence": {
         "required_found": 3,
         "required_total": 3,
         "forbidden_hits": 0,
         "cues": 6,
-        "wall_s": 4.63
+        "wall_s": 7.13
       },
       "opening-credits": {
         "required_found": 2,
         "required_total": 2,
         "forbidden_hits": 0,
         "cues": 6,
-        "wall_s": 3.68
+        "wall_s": 6.1
       }
     }
   },

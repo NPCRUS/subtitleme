@@ -41,6 +41,6 @@ Artifacts (clip MKV, generated SRT, generate work dir, logs) are kept under `.tm
 | id | clip | purpose |
 |---|---|---|
 | `missing-dialogue-0350` | 03:40–04:25 | 3:50–4:20 loop-loss regression; chunk-edge `Таня` truncation |
-| `zhgi-low-confidence` | 58:55–59:25 | `беги` vs `жги` low-confidence ASR (known issue until confidence-aware proofreading lands) |
+| `zhgi-low-confidence` | 58:55–59:25 | low-confidence `беги`/`скинь` → `жги`; focused colloquial-slot review after `давай` |
 | `credits-song-end` | 1:39:55–1:40:35 | credits/sung-lyric filtering and no repetition loop |
 | `opening-credits` | 00:00:25–00:00:45 | opening credit sign dropped, spoken lines retained |

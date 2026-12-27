@@ -222,6 +222,19 @@ pub fn render_source_report(cfg: Config, info: MediaInfo, windows: Vec<SampleWin
         }
     }
     if flags == 0 { h.push("<p class=\"muted\">No deterministic QA flags in the sampled cues.</p>") }
+    let low_total: u64 = low_confidence_total(refined_cues.clone())
+    let unresolved: Vec<UnresolvedLow> = unresolved_low_confidence(refined_cues.clone())
+    if low_total > 0 {
+        h.push("<h3>Low-confidence ASR words</h3>")
+        h.push("<p class=\"muted\">$low_total flagged word(s); ${unresolved.len()} still unchanged in the refined subtitles — spot-check these before translating.</p>")
+        if unresolved.len() > 0 {
+            h.push("<table><thead><tr><th>Time</th><th>Cue</th><th>Unchanged word</th><th>ASR prob.</th></tr></thead><tbody>")
+            for u in unresolved {
+                h.push("<tr class=\"warn\"><td class=\"time\">${format_mmss(u.start_ms)}</td><td>${u.cue_id}</td><td>${html_escape(u.word.clone())}</td><td>${u.prob}</td></tr>")
+            }
+            h.push("</tbody></table>")
+        }
+    }
 
     if refine_skipped {
         h.push("<h2>Source glossary</h2><p class=\"muted\">Skipped with --no-refine.</p>")
@@ -334,6 +347,9 @@ pub fn run_generate_preview(cfg: Config) -> () needs { AudioIntel, LlmBackend, s
         remove_quiet(safe_srt)
         if !r.ok { fail AppError { message: "sample clip rendering failed: ${std.text.trim(r.stderr)}" } }
     }
+    let unresolved_n: u64 = unresolved_low_confidence(st.refined_cues.clone()).len()
+    let low_n: u64 = low_confidence_total(st.refined_cues.clone())
+    if low_n > 0 { log(cfg.clone(), "qa: low-confidence ASR words: $low_n total, ${low_n - unresolved_n} changed, $unresolved_n unchanged (see report QA section)") }
     let report: str = render_source_report(cfg.clone(), info.clone(), windows.clone(), st.raw_cues.clone(), st.refined_cues.clone(), st.glossary_json.clone(), st.detected.clone(), st.fallbacks, cfg.no_refine)
     let report_path: str = join_path(preview.clone(), "report.html")
     write_text_atomic(report_path.clone(), report)?

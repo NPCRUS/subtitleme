@@ -75,3 +75,94 @@ test "refinement chunking keeps order and skips dropped cues" {
     assert chunks[1].len() == 2
     assert chunks[0][1].id == 3
 }
+
+test "refinement prompt includes low-confidence ASR words" {
+    let cue: Cue = new_cue(1, 0, 1000, "Ну, ребята, давай, беги!".clone())
+    cue.low_asr.push(LowAsrWord { text: "беги".clone(), prob: 0.234 })
+    let chunk: Vec<Cue> = Vec.new()
+    chunk.push(cue)
+    let prompt = refine_user_prompt(chunk, Vec.new(), Vec.new(), "{}".clone(), "ru".clone())
+    assert prompt.contains("low_confidence")
+    assert prompt.contains("беги")
+    assert prompt.contains("0.234")
+}
+
+test "unresolved low-confidence helper reports kept words and clears corrected ones" {
+    let cues: Vec<Cue> = Vec.new()
+    let a = new_cue(1, 0, 1000, "Ну, ребята, давай, беги!".clone())
+    a.low_asr.push(LowAsrWord { text: "беги".clone(), prob: 0.234 })
+    let b = new_cue(2, 1000, 2000, "Ну, ребята, давай, жги!".clone())
+    b.low_asr.push(LowAsrWord { text: "беги".clone(), prob: 0.234 })
+    let c = new_cue(3, 2000, 3000, "[door slams]".clone())
+    c.keep = false
+    c.low_asr.push(LowAsrWord { text: "слам".clone(), prob: 0.20 })
+    cues.push(a); cues.push(b); cues.push(c)
+    assert low_confidence_total(cues.clone()) == 2
+    let unresolved = unresolved_low_confidence(cues)
+    assert unresolved.len() == 1
+    assert unresolved[0].cue_id == 1
+    assert unresolved[0].word == "беги"
+}
+
+layer FakeFocus.Fixes: LlmBackend {
+    fn complete(req: ChatRequest) -> ChatResponse fails { LlmError } {
+        let is_focus: bool = false
+        for m in req.messages.clone() {
+            if m.role == "system" && m.content.contains("low-confidence speech-recognition word") { is_focus = true }
+        }
+        let content: str = if is_focus {
+            "{\"best\":\"жги\",\"text\":\"Ну, ребята, давай, жги!\"}".clone()
+        } else {
+            "{\"refined\":[{\"id\":1,\"text\":\"Ну, ребята, давай, беги!\"}]}".clone()
+        }
+        ChatResponse { content, finish_reason: "stop".clone(), prompt_tokens: 1, completion_tokens: 1 }
+    }
+}
+
+test "focused target selects a strongly uncertain word after давай" {
+    let c = new_cue(1, 0, 1000, "Ну, ребята, давай, беги!".clone())
+    c.low_asr.push(LowAsrWord { text: "беги".clone(), prob: 0.23 })
+    assert focused_target(c.clone()).is_some()
+    let high = new_cue(2, 0, 1000, "Ну, ребята, давай, беги!".clone())
+    high.low_asr.push(LowAsrWord { text: "беги".clone(), prob: 0.50 })
+    assert focused_target(high).is_none()
+    let other = new_cue(3, 0, 1000, "Кольцо от парашюта Д-6 ПСМ.".clone())
+    other.low_asr.push(LowAsrWord { text: "ПСМ".clone(), prob: 0.35 })
+    assert focused_target(other).is_none()
+    let name = new_cue(4, 0, 1000, "Давай, Макс!".clone())
+    name.low_asr.push(LowAsrWord { text: "Макс".clone(), prob: 0.38 })
+    assert focused_target(name).is_none()
+}
+
+test "focused reply validation only allows changing the flagged word" {
+    let orig = "Ну, ребята, давай, беги!"
+    let good = FocusedReply { ok: true, best: "жги".clone(), text: "Ну, ребята, давай, жги!".clone() }
+    assert validate_focused_reply(orig.clone(), "беги".clone(), good) == "Ну, ребята, давай, жги!"
+    let short = FocusedReply { ok: true, best: "жги".clone(), text: "Ну, ребята, жги!".clone() }
+    assert validate_focused_reply(orig.clone(), "беги".clone(), short) == orig
+    let wrong_word = FocusedReply { ok: true, best: "жги".clone(), text: "Ну, ребята, давай, скинь!".clone() }
+    assert validate_focused_reply(orig.clone(), "беги".clone(), wrong_word) == orig
+    let mismatch = FocusedReply { ok: true, best: "жги".clone(), text: orig.clone() }
+    assert validate_focused_reply(orig.clone(), "беги".clone(), mismatch) == orig
+    let changed_other = FocusedReply { ok: true, best: "жги".clone(), text: "Ну, парни, давай, жги!".clone() }
+    assert validate_focused_reply(orig.clone(), "беги".clone(), changed_other) == orig
+    let kept = FocusedReply { ok: true, best: "беги".clone(), text: orig.clone() }
+    assert validate_focused_reply(orig, "беги".clone(), kept) == orig
+}
+
+test "focused pass fixes a misheard word after давай without touching the rest" {
+    let cfg = default_config()
+    let cues: Vec<Cue> = Vec.new()
+    let c = new_cue(1, 0, 1000, "Ну, ребята, давай, беги!".clone())
+    c.low_asr.push(LowAsrWord { text: "беги".clone(), prob: 0.234 })
+    cues.push(c)
+    provide { std.sys.MemFs, FakeFocus.Fixes } {
+        let res = refine_source_cues(cues, "{}".clone(), "ru".clone(), cfg, "refine-cache".clone())?
+        assert res.fallback_chunks == 0
+        assert res.focused_reviewed == 1
+        assert res.focused_changes == 1
+        assert res.cues[0].source == "Ну, ребята, давай, жги!"
+        assert res.cues[0].low_asr.len() == 1
+        assert res.cues[0].start_ms == 0 && res.cues[0].end_ms == 1000
+    }
+}

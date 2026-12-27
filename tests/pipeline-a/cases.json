@@ -57,7 +57,7 @@
     },
     {
       "id": "zhgi-low-confidence",
-      "description": "Raw ASR mishears жги as беги (token бег p=0.234); source proofreading must reconsider low-confidence words using context.",
+      "description": "Raw ASR mishears жги as беги/скинь (low token confidence); normal refinement alone rationalizes the word, so the focused low-confidence colloquial-slot review must recover жги while keeping the surrounding ring dialogue.",
       "start_ms": 3535000,
       "end_ms": 3565000,
       "modes": [
@@ -66,7 +66,6 @@
       ],
       "max_wall_s": 90,
       "max_cue_ms": 15000,
-      "known_issue": "Raw ASR says 'беги' (token бег p=0.234); text-only refinement leaves it or guesses another wrong word (e.g. 'скинь'); fixed by confidence-aware refinement.",
       "required": [
         {
           "text": "Парашют специального назначения",
