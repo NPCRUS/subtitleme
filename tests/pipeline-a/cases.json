@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "media_env": "SUBTITLEME_TEST_MEDIA",
+  "default_media": "Gor`ko_2013_BDRip_by_Dalemake.mkv",
+  "cases": [
+    {
+      "id": "missing-dialogue-0350",
+      "description": "Dialogue at 3:50-4:20 that whole-film Whisper lost to a repetition loop; also guards chunk-edge truncation (Таня -> аня).",
+      "start_ms": 220000,
+      "end_ms": 265000,
+      "modes": [
+        "mock",
+        "live"
+      ],
+      "max_wall_s": 90,
+      "max_cue_ms": 15000,
+      "required": [
+        {
+          "text": "Ну-ка, сфоткай меня на фоне",
+          "at_ms": 224000
+        },
+        {
+          "text": "Это видеокамера",
+          "at_ms": 227500
+        },
+        {
+          "text": "Таня, достань мне русского бриллианта",
+          "at_ms": 230800
+        },
+        {
+          "text": "Я думала, мы сегодня шампанское будем",
+          "at_ms": 233000
+        },
+        {
+          "text": "Неправильно ты думала",
+          "at_ms": 235600
+        },
+        {
+          "text": "Сними очки, я тебе говорю",
+          "at_ms": 242000
+        },
+        {
+          "text": "Так что будешь петь Натали",
+          "at_ms": 260500
+        }
+      ],
+      "forbidden": [
+        {
+          "regex": "(?:^|[^\\w])аня(?:\\b|[^\\w])",
+          "reason": "chunk-edge truncation of Таня"
+        },
+        {
+          "regex": "(?:а,?\\s*да\\.?\\s+){2,}чуть-чуть",
+          "reason": "whole-film Whisper repetition loop"
+        }
+      ]
+    },
+    {
+      "id": "zhgi-low-confidence",
+      "description": "Raw ASR mishears жги as беги (token бег p=0.234); source proofreading must reconsider low-confidence words using context.",
+      "start_ms": 3535000,
+      "end_ms": 3565000,
+      "modes": [
+        "mock",
+        "live"
+      ],
+      "max_wall_s": 90,
+      "max_cue_ms": 15000,
+      "known_issue": "Raw ASR says 'беги' (token бег p=0.234); text-only refinement leaves it or guesses another wrong word (e.g. 'скинь'); fixed by confidence-aware refinement.",
+      "required": [
+        {
+          "text": "Парашют специального назначения",
+          "at_ms": 3538600
+        },
+        {
+          "text": "Сергей, это святое кольцо",
+          "at_ms": 3541000
+        },
+        {
+          "text": "Носи счастье",
+          "at_ms": 3546000
+        }
+      ],
+      "live_only_required": [
+        {
+          "text": "Ну, ребята, давай, жги",
+          "at_ms": 3549500
+        }
+      ],
+      "live_only_forbidden": [
+        {
+          "regex": "\\b(?:беги|скинь)\\b",
+          "reason": "misheard/guessed wrong continuation of 'давай, ...' instead of жги"
+        }
+      ]
+    },
+    {
+      "id": "credits-song-end",
+      "description": "End credits / closing song: voice-only filtering must drop credit text and sung lyrics, and no repetition loops may reappear.",
+      "start_ms": 5995000,
+      "end_ms": 6035000,
+      "modes": [
+        "live"
+      ],
+      "max_wall_s": 90,
+      "max_cue_ms": 15000,
+      "required": [],
+      "forbidden": [
+        {
+          "text": "Субтитры",
+          "reason": "subtitle credit sign"
+        },
+        {
+          "text": "DimaTorzok",
+          "reason": "subtitle credit name"
+        },
+        {
+          "text": "аисты",
+          "reason": "sung closing lyric"
+        },
+        {
+          "regex": "чуть-чуть[\\s\\W]*(?:чуть-чуть|а,?\\s*да)",
+          "reason": "old repetition loop"
+        }
+      ],
+      "allow_no_dialogue": true
+    },
+    {
+      "id": "opening-credits",
+      "description": "Opening subtitle credit sign must be filtered while the opening spoken lines are kept.",
+      "start_ms": 25000,
+      "end_ms": 45000,
+      "modes": [
+        "mock",
+        "live"
+      ],
+      "max_wall_s": 90,
+      "max_cue_ms": 15000,
+      "required": [
+        {
+          "text": "Привет, Наташа и Рома",
+          "at_ms": 36800
+        },
+        {
+          "text": "Вот, это ваше свадебное видео",
+          "at_ms": 38900
+        }
+      ],
+      "live_only_forbidden": [
+        {
+          "text": "Субтитры",
+          "reason": "opening subtitle credit sign"
+        },
+        {
+          "text": "Симон",
+          "reason": "opening subtitle credit name"
+        }
+      ]
+    }
+  ]
+}

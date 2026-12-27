@@ -58,8 +58,12 @@ blood check
 BLOOD_NO_VERDICT_CACHE=1 blood test     # 35 tests, all native, via BLOOD_CC wrapper
 blood lint                              # 0 findings (blood-lint.json allows noisy style rules)
 blood build subtitleme.main -o ./bin/subtitleme
-scripts/smoke.sh
+scripts/smoke.sh                                  # synthetic full chain, mock LLM
+scripts/pipeline-a-tests.sh --mode mock           # real toy clips -> generate, mock LLM (free)
+scripts/pipeline-a-tests.sh --mode live           # real DeepSeek quality regression vs baseline (~$0.02/run)
 ```
+
+- Pipeline A regression set lives in `tests/pipeline-a/` (`cases.json`, `baseline.json`, README). Clips are extracted from the toy MKV on demand into `.tmp/pipeline-a/<mode>/<case>/` (not committed). `scripts/pipeline-a-tests.sh` checks required/forbidden phrases, timings, structure and baseline metrics; `--update-baseline` only after inspecting results. Known issues (`known_issue`) report `KNOWN` and are non-fatal until fixed; remove the flag when fixed.
 
 - Tests live in sibling `*_tests.blood` files. Use fake `LlmBackend` layers (`FakeLlm.Stateless`, `FakeRefiner.Good/Bad`) and `MemFs`/Mock server; no live API in unit tests.
 - `BLOOD_CC=scripts/blood-cc.sh` adds `-Wl,-rpath,$ROOT/vendor/audio/shared/lib` on link steps so Blood test binaries spawned from `/tmp` (without `LD_LIBRARY_PATH`) load shared sherpa/ONNX Runtime libs. Always use it for `blood test`/`blood build`.

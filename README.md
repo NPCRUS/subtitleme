@@ -157,8 +157,12 @@ blood check
 BLOOD_NO_VERDICT_CACHE=1 blood test             # 35 tests, all native
 blood lint                                      # 0 findings
 blood build subtitleme.main -o ./bin/subtitleme
-scripts/smoke.sh                                # generate/no-refine -> translate -> mux + embedded + preview + cache
+scripts/smoke.sh                                # synthetic chain: generate -> translate -> mux + embedded + preview + cache
+scripts/pipeline-a-tests.sh --mode mock         # real toy-film audio clips -> actual generate (mock LLM, free)
+scripts/pipeline-a-tests.sh --mode live         # same with real DeepSeek; checks source-subtitle quality vs baseline
 ```
+
+**Pipeline A regression tests** (`tests/pipeline-a/`, `scripts/pipeline-a-tests.sh`): clips are extracted on demand from the toy MKV (not committed) and run through the real audio pipeline; `cases.json` defines required/forbidden phrases, timing windows, structural QA and wall budgets, and `baseline.json` records metrics so accuracy regressions fail. `missing-dialogue-0350` guards the 3:50–4:20 loss and `Таня` truncation; `zhgi-low-confidence` tracks `беги/жги`; `credits-song-end` and `opening-credits` guard dialogue-only filtering. See `tests/pipeline-a/README.md`.
 
 `BLOOD_CC=scripts/blood-cc.sh` wraps `clang` and appends `-Wl,-rpath,$ROOT/vendor/audio/shared/lib` on link steps so Blood's test binaries (spawned from `/tmp` without `LD_LIBRARY_PATH`) can load the local shared sherpa/ONNX Runtime libs. The `./subtitleme` launcher sets `LD_LIBRARY_PATH` for normal runs.
 

@@ -1,0 +1,58 @@
+{
+  "modes": {
+    "live": {
+      "missing-dialogue-0350": {
+        "required_found": 7,
+        "required_total": 7,
+        "forbidden_hits": 0,
+        "cues": 15,
+        "wall_s": 17.0
+      },
+      "zhgi-low-confidence": {
+        "required_found": 3,
+        "required_total": 4,
+        "forbidden_hits": 0,
+        "cues": 6,
+        "wall_s": 10.62
+      },
+      "credits-song-end": {
+        "required_found": 0,
+        "required_total": 0,
+        "forbidden_hits": 0,
+        "cues": 0,
+        "wall_s": 9.68
+      },
+      "opening-credits": {
+        "required_found": 2,
+        "required_total": 2,
+        "forbidden_hits": 0,
+        "cues": 5,
+        "wall_s": 8.59
+      }
+    },
+    "mock": {
+      "missing-dialogue-0350": {
+        "required_found": 7,
+        "required_total": 7,
+        "forbidden_hits": 0,
+        "cues": 15,
+        "wall_s": 9.51
+      },
+      "zhgi-low-confidence": {
+        "required_found": 3,
+        "required_total": 3,
+        "forbidden_hits": 0,
+        "cues": 6,
+        "wall_s": 4.63
+      },
+      "opening-credits": {
+        "required_found": 2,
+        "required_total": 2,
+        "forbidden_hits": 0,
+        "cues": 6,
+        "wall_s": 3.68
+      }
+    }
+  },
+  "version": 1
+}

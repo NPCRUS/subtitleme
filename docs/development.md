@@ -42,6 +42,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood test     # 35 tests, all native
 blood lint                              # 0 findings (blood-lint.json allows noisy style rules)
 blood build subtitleme.main -o ./bin/subtitleme
 scripts/smoke.sh
+scripts/pipeline-a-tests.sh --mode mock   # real clips, mock LLM (free)
+scripts/pipeline-a-tests.sh --mode live   # real clips, real DeepSeek, baseline-checked
 ```
 
 - Tests use fake `LlmBackend` layers (`FakeLlm.Stateless`, `FakeRefiner.Good/Bad`), `MemFs`, pure parsers/validators, sample-selection/report tests. No live API in unit tests.
