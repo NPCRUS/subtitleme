@@ -85,11 +85,11 @@ int32_t sm_transcribe(const char *wav_path,
   "language": "ru",
   "duration_ms": 13266,
   "segments": [{"start_ms": 0, "end_ms": 3260, "text": " ...", "no_speech_prob": 0.0}],
-  "tokens": [{"start_ms": 220, "end_ms": 220, "p": 0.9918, "text": "обр"}]
+  "tokens": [{"start_ms": 220, "end_ms": 220, "p": 0.9918, "seg": 0, "text": "обр"}]
 }
 ```
 
-Token timings come from whisper token timestamps (`t0*10`, `t1*10` → ms). Whisper subword tokens are grouped into words/cues in Blood. `sm_transcribe` currently returns ASR only; `sm_analyze` is called separately for VAD/diarization/tags.
+Token timings come from whisper token timestamps (`t0*10`, `t1*10` → ms); `seg` is the owning Whisper segment index. Whisper subword tokens are grouped into words/cues in Blood, and segment boundaries are used as cue/turn boundaries. `sm_transcribe` currently returns ASR only; `sm_analyze` is called separately for VAD/diarization/tags.
 
 ## Linking (important)
 

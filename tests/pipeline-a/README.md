@@ -33,7 +33,8 @@ Artifacts (clip MKV, generated SRT, generate work dir, logs) are kept under `.tm
 - **Required phrases**: normalized (case/punctuation-insensitive, ё→е) substring match in a kept cue overlapping the expected time (±2500 ms, film-absolute converted to clip-relative).
 - **Forbidden patterns/text**: regex or normalized text must not appear in any kept cue.
 - `live_only_*` assertions are skipped in mock mode because classifier/proofreading behavior is replaced by the mock LLM.
-- **Structure**: valid cues, non-overlapping monotonic timings, no empty cues, cue duration ≤ `max_cue_ms`, no normalized cue text repeated ≥4 times.
+- **Structure**: valid cues, non-overlapping monotonic timings, no empty cues, cue duration ≤ `max_cue_ms`, optional `max_cue_chars`/`min_cues`, no normalized cue text repeated ≥4 times.
+- **Separate turns** (`separate`): listed phrase pairs must not appear together in one cue; guards per-turn splitting in chaotic dialogue.
 - **Known issues**: a case with `known_issue` reports `KNOWN` (not a failure) while unmet; its metrics are still baseline-checked so it cannot silently get worse. Remove `known_issue` once fixed.
 
 ## Cases
@@ -42,5 +43,6 @@ Artifacts (clip MKV, generated SRT, generate work dir, logs) are kept under `.tm
 |---|---|---|
 | `missing-dialogue-0350` | 03:40–04:25 | 3:50–4:20 loop-loss regression; chunk-edge `Таня` truncation |
 | `zhgi-low-confidence` | 58:55–59:25 | low-confidence `беги`/`скинь` → `жги`; focused colloquial-slot review after `давай` |
+| `chaotic-overlap-0130` | 1:30–2:30 | long dense window split into shorter overlapping ASR passes; rapid turns stay separate cues; no lost/garbled words |
 | `credits-song-end` | 1:39:55–1:40:35 | credits/sung-lyric filtering and no repetition loop |
 | `opening-credits` | 00:00:25–00:00:45 | opening credit sign dropped, spoken lines retained |

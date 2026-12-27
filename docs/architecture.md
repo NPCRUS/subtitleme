@@ -15,7 +15,8 @@ probe + select audio
   → 16 kHz mono WAV
   → full analysis: VAD + diarization + audio tags
   → chunked ASR over VAD windows (≤27 s, non-overlapping, cached per window)
-  → cue builder (no mid-word split, dangling-clause merge, timing clamp)
+  → second-pass dense-window split (long/dense/noisy windows re-decoded as ~8–10 s overlapping sub-windows, stitched by segment core)
+  → cue builder (segment/turn boundaries, no mid-word split, same-segment dangling-clause merge, timing clamp)
   → dialogue-only filter (loop guard + heuristics + LLM classifier; dropped reasons kept)
   → source glossary/context pass (names/terms/characters; map-reduce for long films)
   → source-language proofreading (chunked LLM; fixes ASR errors, names, punctuation, grammar)
@@ -25,8 +26,10 @@ probe + select audio
 
 - `generate` never builds a target brief, never translates, never muxes.
 - Chunked ASR is essential: whole-film Whisper looped on non-speech and lost real dialogue. VAD windows keep context small; tokens from chunked transcripts are not re-filtered against VAD (edge letters were lost otherwise).
+- **Dense-window second pass:** a long (>12 s) first-pass window with many low-confidence words, no sentence punctuation or very dense words/sec is re-transcribed as balanced ~8–10 s sub-windows with 1 s overlap. Whisper segments are assigned to the sub-window whose midpoint core owns the segment midpoint, then tokens/segments are renumbered so phrases stay whole without overlap duplicates. First-pass chunks remain cached; sub-window transcripts cache under `asr/split_<start>_<end>.json`. `asr.key` includes the algorithm version.
+- **Cue boundaries:** Whisper token `seg` indexes are preserved through stitching; `build_cues_from_transcript` splits at segment boundaries as well as sentence punctuation, pauses, speaker changes and width limits. `merge_dangling_cues` never merges across different segments or turns, so rapid chaotic exchanges become separate cues without speaker labels/dashes.
 - Source proofreading preserves cue IDs/timings and never translates, filters, merges or splits cues. Invalid/truncated replies are retried/split; a failed single cue keeps its original text (fallback). Chunks are cached by prompt hash.
-- ASR token probabilities are carried onto cues as `low_asr` words (min subword prob < 0.55). After normal proofreading, a focused single-cue review runs at LLM temperature 0 for strongly uncertain lowercase words immediately after «давай/давайте» (a short colloquial imperative/exclamatory slot that plain proofreading tends to rationalize). It deliberately omits the ASR-derived glossary, asks the model to recall common colloquial expressions first, requires close phonetic similarity, and a strict validator accepts only a one-word change with identical word order/count. Its results are cached under `refine/focus/`.
+- ASR token probabilities are carried onto cues as `low_asr` words (min subword prob < 0.55). After normal proofreading, a focused single-cue review runs three deterministic (temperature 0) LLM samples for strongly uncertain lowercase words immediately after «давай/давайте» (a short colloquial imperative/exclamatory slot that plain proofreading tends to rationalize). It deliberately omits the ASR-derived glossary, asks the model to recall common colloquial expressions first, requires close phonetic similarity, majority-votes `best` across samples (ties prefer a changed repair), and a strict validator accepts only a one-word change with identical word order/count. Its results are cached under `refine/focus/`.
 - Remaining unchanged low-confidence words are reported as QA warnings (first 12 in CLI logs; full list in `--dry-run` report) for human spot-checking before translation.
 - `--no-refine` skips glossary + proofreading. `--refresh-refine` rebuilds glossary/refinement/preview while keeping audio/ASR/dialogue caches.
 - `--dry-run` runs the same acquisition/filter/glossary/proofreading logic on VAD-dense sampled windows and emits source-language burned-in clips + `report.html`. It writes no full SRT and no MKV.
@@ -43,7 +46,7 @@ vad.json                                          # dry-run VAD scan
 
 - `asr.key` = hash(input, duration, audio stream, language hint, audio models, LLM model/temperature). Mismatch resets the generate cache.
 - `refine.key` = hash(refine prompt version, detected language, LLM model/temperature, `--no-refine`, dialogue JSON). Mismatch resets only glossary/refined/refine/preview.
-- `dialogue.json` carries each cue's low-confidence ASR words; an older dialogue cache without `low_asr` is rebuilt from the cached transcript/analysis (classifier rerun, no ASR rerun).
+- `dialogue.json` carries each cue's low-confidence ASR words and Whisper segment index; an older dialogue cache without `low_asr`/`segment` is rebuilt from the cached transcript/analysis (classifier rerun, no ASR rerun).
 - Preview resets its own `preview/` when windows/settings change; `vad.json` and `audio.wav` stay.
 
 ## `translate` — existing subtitles → target SRT

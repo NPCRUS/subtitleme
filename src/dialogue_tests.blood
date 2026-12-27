@@ -13,12 +13,12 @@ fn empty_analysis() -> AudioAnalysis {
 test "token grouping never splits mid-word and splits at sentence boundaries" {
     let toks: Vec<AsrToken> = Vec.new()
     // Build a synthetic Russian-like sequence with subword pieces.
-    toks.push(AsrToken { start_ms: 0, end_ms: 200, p: 0.9, text: " При".clone() })
-    toks.push(AsrToken { start_ms: 200, end_ms: 300, p: 0.9, text: "вет".clone() })
-    toks.push(AsrToken { start_ms: 300, end_ms: 400, p: 0.9, text: ",".clone() })
-    toks.push(AsrToken { start_ms: 400, end_ms: 600, p: 0.9, text: " как".clone() })
-    toks.push(AsrToken { start_ms: 600, end_ms: 800, p: 0.9, text: " дела?".clone() })
-    toks.push(AsrToken { start_ms: 1400, end_ms: 1600, p: 0.9, text: " Спасибо".clone() })
+    toks.push(AsrToken { start_ms: 0, end_ms: 200, p: 0.9, seg: 0, text: " При".clone() })
+    toks.push(AsrToken { start_ms: 200, end_ms: 300, p: 0.9, seg: 0, text: "вет".clone() })
+    toks.push(AsrToken { start_ms: 300, end_ms: 400, p: 0.9, seg: 0, text: ",".clone() })
+    toks.push(AsrToken { start_ms: 400, end_ms: 600, p: 0.9, seg: 0, text: " как".clone() })
+    toks.push(AsrToken { start_ms: 600, end_ms: 800, p: 0.9, seg: 0, text: " дела?".clone() })
+    toks.push(AsrToken { start_ms: 1400, end_ms: 1600, p: 0.9, seg: 0, text: " Спасибо".clone() })
     // A long gap inside a word must not split the word either.
         let tr: Transcript = Transcript { language: "ru".clone(), duration_ms: 20000, segments: Vec.new(), tokens: toks }
     let cues = build_cues_from_transcript(tr, empty_analysis())
@@ -112,14 +112,14 @@ test "transcript prefilter strips SDH tags and drops music-only cues" {
 
 test "low-confidence ASR words are attached to their cue, punctuation ignored" {
     let toks: Vec<AsrToken> = Vec.new()
-    toks.push(AsrToken { start_ms: 0, end_ms: 100, p: 0.98, text: " Ну".clone() })
-    toks.push(AsrToken { start_ms: 100, end_ms: 150, p: 0.80, text: ",".clone() })
-    toks.push(AsrToken { start_ms: 150, end_ms: 300, p: 0.99, text: " ребята".clone() })
-    toks.push(AsrToken { start_ms: 300, end_ms: 450, p: 0.93, text: " давай".clone() })
-    toks.push(AsrToken { start_ms: 450, end_ms: 500, p: 0.40, text: ",".clone() })
-    toks.push(AsrToken { start_ms: 500, end_ms: 700, p: 0.234, text: " бег".clone() })
-    toks.push(AsrToken { start_ms: 700, end_ms: 800, p: 0.961, text: "и".clone() })
-    toks.push(AsrToken { start_ms: 800, end_ms: 900, p: 0.50, text: "!".clone() })
+    toks.push(AsrToken { start_ms: 0, end_ms: 100, p: 0.98, seg: 0, text: " Ну".clone() })
+    toks.push(AsrToken { start_ms: 100, end_ms: 150, p: 0.80, seg: 0, text: ",".clone() })
+    toks.push(AsrToken { start_ms: 150, end_ms: 300, p: 0.99, seg: 0, text: " ребята".clone() })
+    toks.push(AsrToken { start_ms: 300, end_ms: 450, p: 0.93, seg: 0, text: " давай".clone() })
+    toks.push(AsrToken { start_ms: 450, end_ms: 500, p: 0.40, seg: 0, text: ",".clone() })
+    toks.push(AsrToken { start_ms: 500, end_ms: 700, p: 0.234, seg: 0, text: " бег".clone() })
+    toks.push(AsrToken { start_ms: 700, end_ms: 800, p: 0.961, seg: 0, text: "и".clone() })
+    toks.push(AsrToken { start_ms: 800, end_ms: 900, p: 0.50, seg: 0, text: "!".clone() })
     let tr: Transcript = Transcript { language: "ru".clone(), duration_ms: 9000, segments: Vec.new(), tokens: toks }
     let cues = build_cues_from_transcript(tr, empty_analysis())
     assert cues.len() == 1
@@ -127,4 +127,93 @@ test "low-confidence ASR words are attached to their cue, punctuation ignored" {
     assert cues[0].low_asr.len() == 1
     assert cues[0].low_asr[0].text == "беги"
     assert cues[0].low_asr[0].prob < 0.3
+}
+
+test "ASR segment boundaries become cue boundaries and are not merged across turns" {
+    let segs: Vec<AsrSegment> = Vec.new()
+    segs.push(AsrSegment { start_ms: 0, end_ms: 1250, text: "Привет, как дела?".clone(), no_speech_prob: 0.0 })
+    segs.push(AsrSegment { start_ms: 1250, end_ms: 2500, text: "пока!".clone(), no_speech_prob: 0.0 })
+    let toks: Vec<AsrToken> = Vec.new()
+    toks.push(AsrToken { start_ms: 0, end_ms: 500, p: 0.9, seg: 0, text: " Привет".clone() })
+    toks.push(AsrToken { start_ms: 500, end_ms: 550, p: 0.9, seg: 0, text: ",".clone() })
+    toks.push(AsrToken { start_ms: 550, end_ms: 800, p: 0.9, seg: 0, text: " как".clone() })
+    toks.push(AsrToken { start_ms: 800, end_ms: 1100, p: 0.9, seg: 0, text: " дела".clone() })
+    toks.push(AsrToken { start_ms: 1100, end_ms: 1200, p: 0.9, seg: 0, text: "?".clone() })
+    toks.push(AsrToken { start_ms: 1300, end_ms: 1700, p: 0.9, seg: 1, text: " пока".clone() })
+    toks.push(AsrToken { start_ms: 1700, end_ms: 1800, p: 0.9, seg: 1, text: "!".clone() })
+    let tr: Transcript = Transcript { language: "ru".clone(), duration_ms: 2500, segments: segs, tokens: toks }
+    let cues = build_cues_from_transcript(tr, empty_analysis())
+    assert cues.len() == 2
+    assert cues[0].source == "Привет, как дела?"
+    assert cues[1].source == "пока!"
+    assert cues[0].segment == 0
+    assert cues[1].segment == 1
+}
+
+test "dense long ASR windows are split into balanced overlapping sub-windows" {
+    let win = SpeechRegion { start_ms: 111940, end_ms: 137230 }
+    let parts = split_asr_window(win)
+    assert parts.len() == 3
+    assert parts[0].start_ms == 111940
+    assert parts[2].end_ms == 137230
+    for p in parts.clone() {
+        assert p.end_ms - p.start_ms <= DENSE_SPLIT_MAX_MS
+    }
+    assert parts[1].start_ms < parts[0].end_ms
+    assert parts[2].start_ms < parts[1].end_ms
+}
+
+test "window quality flags dense unpunctuated low-confidence windows only" {
+    let words = [" раз", " два", " три", " четыре", " пять", " шесть", " семь", " восемь", " девять", " десять"]
+    let low_toks: Vec<AsrToken> = Vec.new()
+    for i in 0..words.len() {
+        low_toks.push(AsrToken { start_ms: i * 400, end_ms: i * 400 + 300, p: 0.20, seg: 0, text: words[i].clone() })
+    }
+    let low_tr: Transcript = Transcript { language: "ru".clone(), duration_ms: 20000, segments: Vec.new(), tokens: low_toks }
+    let long_win = SpeechRegion { start_ms: 0, end_ms: 20000 }
+    assert window_needs_split(long_win, low_tr.clone())
+    let short_win = SpeechRegion { start_ms: 0, end_ms: 9000 }
+    assert !window_needs_split(short_win, low_tr)
+
+    let good_toks: Vec<AsrToken> = Vec.new()
+    for i in 0..3u64 {
+        good_toks.push(AsrToken { start_ms: i * 4000, end_ms: i * 4000 + 900, p: 0.95, seg: 0, text: " Привет".clone() })
+        good_toks.push(AsrToken { start_ms: i * 4000 + 900, end_ms: i * 4000 + 1000, p: 0.99, seg: 0, text: ".".clone() })
+    }
+    let good_tr: Transcript = Transcript { language: "ru".clone(), duration_ms: 20000, segments: Vec.new(), tokens: good_toks }
+    assert !window_needs_split(long_win, good_tr)
+}
+
+test "merging split transcripts assigns whole segments to overlapping window cores" {
+    let subs: Vec<SpeechRegion> = Vec.new()
+    subs.push(SpeechRegion { start_ms: 1000, end_ms: 2000 })
+    subs.push(SpeechRegion { start_ms: 1500, end_ms: 2500 })
+    // Cut between windows is (2000 + 1500) / 2 = 1750.
+    let t1_segs: Vec<AsrSegment> = Vec.new()
+    t1_segs.push(AsrSegment { start_ms: 0, end_ms: 300, text: " один".clone(), no_speech_prob: 0.0 })
+    t1_segs.push(AsrSegment { start_ms: 600, end_ms: 950, text: " дубль".clone(), no_speech_prob: 0.0 })
+    let t1_toks: Vec<AsrToken> = Vec.new()
+    t1_toks.push(AsrToken { start_ms: 0, end_ms: 200, p: 0.9, seg: 0, text: " один".clone() })
+    t1_toks.push(AsrToken { start_ms: 700, end_ms: 900, p: 0.9, seg: 1, text: " дубль".clone() })
+    let t1: Transcript = Transcript { language: "ru".clone(), duration_ms: 1000, segments: t1_segs, tokens: t1_toks }
+    let t2_segs: Vec<AsrSegment> = Vec.new()
+    t2_segs.push(AsrSegment { start_ms: 250, end_ms: 450, text: " дубль".clone(), no_speech_prob: 0.0 })
+    t2_segs.push(AsrSegment { start_ms: 700, end_ms: 900, text: " два".clone(), no_speech_prob: 0.0 })
+    let t2_toks: Vec<AsrToken> = Vec.new()
+    t2_toks.push(AsrToken { start_ms: 250, end_ms: 450, p: 0.9, seg: 0, text: " дубль".clone() })
+    t2_toks.push(AsrToken { start_ms: 700, end_ms: 900, p: 0.9, seg: 1, text: " два".clone() })
+    let t2: Transcript = Transcript { language: "ru".clone(), duration_ms: 1000, segments: t2_segs, tokens: t2_toks }
+    let ts: Vec<Transcript> = Vec.new()
+    ts.push(t1); ts.push(t2)
+    let merged = merge_split_transcripts(subs, ts)
+    // t1's "дубль" segment midpoint 1775 > 1750 is dropped; t2's "дубль" midpoint 1850 is kept.
+    assert merged.segments.len() == 3
+    assert merged.tokens.len() == 3
+    assert merged.tokens[0].text == " один"
+    assert merged.tokens[1].text == " дубль"
+    assert merged.tokens[1].seg == 1
+    assert merged.tokens[1].start_ms == 1750
+    assert merged.tokens[2].text == " два"
+    assert merged.tokens[2].seg == 2
+    assert merged.tokens[2].start_ms == 2200
 }

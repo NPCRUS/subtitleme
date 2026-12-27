@@ -19,6 +19,7 @@ pub struct Cue {
     pub keep: bool,
     pub reason: str,
     pub low_asr: Vec<LowAsrWord>,
+    pub segment: u64,
 }
 
 @derive(std.Json)
@@ -39,6 +40,7 @@ pub fn new_cue(id: u64, start_ms: u64, end_ms: u64, text: str) -> Cue {
         keep: true,
         reason: "".clone(),
         low_asr: Vec.new(),
+        segment: 0u64,
     }
 }
 

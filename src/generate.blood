@@ -198,6 +198,181 @@ priv fn push_padded_window(mut wins: Vec<SpeechRegion>, arr: Vec<SpeechRegion>, 
     if e > s + 300 { wins.push(SpeechRegion { start_ms: s, end_ms: e }) }
 }
 
+// Long dense/chaotic speech windows make Whisper drift across several speakers, losing words and
+// punctuation. A second pass splits only those flagged windows into shorter overlapping windows
+// and stitches tokens/segments by time core. Normal windows keep their first-pass cache.
+pub const DENSE_SPLIT_MIN_MS: u64 = 12000
+pub const DENSE_SPLIT_MAX_MS: u64 = 10000
+pub const DENSE_SPLIT_OVERLAP_MS: u64 = 2000
+const VERY_LOW_ASR_PROB: f64 = 0.35
+
+@derive(Copy)
+pub struct WindowQuality {
+    pub words: u64,
+    pub low: u64,
+    pub very_low: u64,
+    pub punctuation: u64,
+}
+
+priv fn has_sentence_punct(raw: str) -> bool {
+    let t: str = std.text.trim(raw)
+    if t.len() == 0 { return false }
+    let last: u8 = t.byte(t.len() - 1)
+    if last == '.' || last == '!' || last == '?' { return true }
+    t.contains("…")
+}
+
+/// Word-level quality summary used only to decide whether a long ASR window needs a second pass.
+pub fn window_quality(tr: Transcript) -> WindowQuality {
+    let q: WindowQuality = WindowQuality { words: 0, low: 0, very_low: 0, punctuation: 0 }
+    let in_word: bool = false
+    let w_min_p: f64 = 1.0
+    for tok in tr.tokens {
+        if has_sentence_punct(tok.text.clone()) { q.punctuation += 1 }
+        let txt: str = tok.text.clone()
+        if has_word_chars(txt.clone()) {
+            let starts_space: bool = txt.starts_with(" ")
+            if starts_space || !in_word {
+                if in_word {
+                    q.words += 1
+                    if w_min_p < LOW_ASR_PROB { q.low += 1 }
+                    if w_min_p < VERY_LOW_ASR_PROB { q.very_low += 1 }
+                }
+                in_word = true
+                w_min_p = tok.p
+            } else if tok.p < w_min_p {
+                w_min_p = tok.p
+            }
+        } else if in_word {
+            q.words += 1
+            if w_min_p < LOW_ASR_PROB { q.low += 1 }
+            if w_min_p < VERY_LOW_ASR_PROB { q.very_low += 1 }
+            in_word = false
+        }
+    }
+    if in_word {
+        q.words += 1
+        if w_min_p < LOW_ASR_PROB { q.low += 1 }
+        if w_min_p < VERY_LOW_ASR_PROB { q.very_low += 1 }
+    }
+    q
+}
+
+/// Flags long windows whose first-pass transcript is dense, unpunctuated or low-confidence.
+pub fn window_needs_split(win: SpeechRegion, tr: Transcript) -> bool {
+    let dur: u64 = win.end_ms - win.start_ms
+    if dur <= DENSE_SPLIT_MIN_MS { return false }
+    let q: WindowQuality = window_quality(tr)
+    if q.words < 8u64 { return false }
+    if q.low * 100u64 >= q.words * 35u64 { return true }
+    if q.very_low >= 5u64 { return true }
+    if q.punctuation == 0u64 && q.words * 1000u64 >= dur * 2u64 { return true }
+    false
+}
+
+/// Splits a long speech window into balanced shorter windows with a small overlap.
+pub fn split_asr_window(win: SpeechRegion) -> Vec<SpeechRegion> {
+    let out: Vec<SpeechRegion> = Vec.new()
+    let dur: u64 = win.end_ms - win.start_ms
+    if dur <= DENSE_SPLIT_MAX_MS {
+        out.push(win)
+        return out
+    }
+    let ov: u64 = DENSE_SPLIT_OVERLAP_MS
+    let denom: u64 = DENSE_SPLIT_MAX_MS - ov
+    let span: u64 = if dur > ov { dur - ov } else { 1u64 }
+    let n: u64 = (span + denom - 1u64) / denom
+    if n <= 1u64 {
+        out.push(win)
+        return out
+    }
+    let len: u64 = (dur + (n - 1u64) * ov) / n
+    let step: u64 = if len > ov { len - ov } else { 1u64 }
+    for i in 0..n {
+        let s: u64 = win.start_ms + i * step
+        let e0: u64 = s + len
+        let e: u64 = if i + 1u64 == n || e0 > win.end_ms { win.end_ms } else { e0 }
+        if e > s + 300u64 {
+            out.push(SpeechRegion { start_ms: s, end_ms: e })
+        }
+    }
+    out
+}
+
+/// Stitches overlapping sub-window transcripts at segment level: each Whisper segment is owned by
+/// the window whose midpoint core contains the segment midpoint, then its tokens are renumbered to
+/// the merged segment index. This keeps phrases whole and avoids edge-token splits/duplicates.
+pub fn merge_split_transcripts(subs: Vec<SpeechRegion>, transcripts: Vec<Transcript>) -> Transcript {
+    let tokens: Vec<AsrToken> = Vec.new()
+    let segments: Vec<AsrSegment> = Vec.new()
+    let n: u64 = subs.len()
+    let lang: str = "und".clone()
+    let last_end: u64 = if n > 0 { subs[n - 1].end_ms } else { 0u64 }
+    for i in 0..n {
+        let w: SpeechRegion = subs[i]
+        let tr: Transcript = transcripts[i].clone()
+        if lang == "und" && tr.language.len() > 0 && tr.language != "und" { lang = tr.language.clone() }
+        let left_cut: u64 = if i == 0 { 0u64 } else { (subs[i - 1].end_ms + w.start_ms) / 2u64 }
+        let right_cut: u64 = if i + 1u64 < n { (w.end_ms + subs[i + 1].start_ms) / 2u64 } else { last_end + 1u64 }
+        let src_segs: Vec<AsrSegment> = tr.segments.clone()
+        let seg_map: Vec<u64> = Vec.new()
+        for seg in src_segs {
+            let ss: u64 = seg.start_ms + w.start_ms
+            let ee: u64 = seg.end_ms + w.start_ms
+            let half: u64 = if ee > ss { (ee - ss) / 2u64 } else { 0u64 }
+            let mid: u64 = ss + half
+            if mid >= left_cut && mid < right_cut {
+                let cs: u64 = if ss < left_cut { left_cut } else { ss }
+                let ce0: u64 = if i + 1u64 < n && ee > right_cut { right_cut } else { ee }
+                let ce: u64 = if ce0 > cs { ce0 } else { cs + 1u64 }
+                let final_idx: u64 = segments.len()
+                segments.push(AsrSegment { start_ms: cs, end_ms: ce, text: seg.text.clone(), no_speech_prob: seg.no_speech_prob })
+                seg_map.push(final_idx + 1u64)
+            } else {
+                seg_map.push(0u64)
+            }
+        }
+        for tok in tr.tokens {
+            if tok.seg < seg_map.len() {
+                let mapped: u64 = seg_map[tok.seg]
+                if mapped > 0u64 {
+                    let abs_s: u64 = tok.start_ms + w.start_ms
+                    let abs_e: u64 = tok.end_ms + w.start_ms
+                    tokens.push(AsrToken { start_ms: abs_s, end_ms: abs_e, p: tok.p, seg: mapped - 1u64, text: tok.text.clone() })
+                }
+            }
+        }
+    }
+    let duration_ms: u64 = if n > 0 { last_end - subs[0].start_ms } else { 0u64 }
+    Transcript { language: lang, duration_ms, segments, tokens }
+}
+
+/// Transcribes one window range from full_wav, reusing its cached per-window JSON when present.
+fn transcribe_range(full_wav: str, start_ms: u64, end_ms: u64, cfg: Config, hint: str, asr_dir: str, cache_base: str) -> Transcript needs { AudioIntel, std.sys.Fs, std.sys.Process } fails { AppError } {
+    let dur: u64 = end_ms - start_ms
+    let wav_path: str = join_path(asr_dir, "$cache_base.wav")
+    let json_path: str = join_path(asr_dir, "$cache_base.json")
+    match load_transcript_cache(json_path.clone()) {
+        .Some(t) => t,
+        .None => {
+            let args: Vec<str> = [
+                "-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(),
+                "-ss".clone(), format_seconds_precise(start_ms),
+                "-t".clone(), format_seconds_precise(dur),
+                "-i".clone(), full_wav.clone(),
+                "-ac".clone(), "1".clone(), "-ar".clone(), "16000".clone(),
+                "-c:a".clone(), "pcm_s16le".clone(), wav_path.clone(),
+            ]
+            let r: ToolResult = run_tool("ffmpeg", args)
+            if !r.ok { fail AppError { message: "ASR window extraction failed: ${std.text.trim(r.stderr)}" } }
+            let t: Transcript = transcribe_audio(wav_path.clone(), cfg, hint, json_path.clone())?
+            save_transcript_cache(json_path, t.clone())?
+            remove_quiet(wav_path)
+            t
+        },
+    }
+}
+
 /// Transcribes a full film in VAD-sized windows, caching each window's transcript. Offsets are
 /// applied while merging so the result has film-relative timestamps.
 pub fn transcribe_chunked(full_wav: str, analysis: AudioAnalysis, cfg: Config, hint: str, asr_dir: str) -> Transcript needs { AudioIntel, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
@@ -213,49 +388,49 @@ pub fn transcribe_chunked(full_wav: str, analysis: AudioAnalysis, cfg: Config, h
     let language: str = if hint.len() > 0 { hint } else { "und".clone() }
     let mut_lang: str = language.clone()
     let idx: u64 = 0
+    let split_count: u64 = 0
     for w in wins {
         idx += 1
-        let dur: u64 = w.end_ms - w.start_ms
         let base: str = "chunk_${idx}_${w.start_ms}_${w.end_ms}".clone()
-        let wav_path: str = join_path(asr_dir, "$base.wav")
-        let json_path: str = join_path(asr_dir, "$base.json")
-        let tr_opt: Option<Transcript> = load_transcript_cache(json_path)
-        let tr: Transcript = match tr_opt {
-            .Some(t) => t,
-            .None => {
-                // Extract this window from the already-16k mono WAV.
-                let args: Vec<str> = [
-                    "-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(),
-                    "-ss".clone(), format_seconds_precise(w.start_ms),
-                    "-t".clone(), format_seconds_precise(dur),
-                    "-i".clone(), full_wav.clone(),
-                    "-ac".clone(), "1".clone(), "-ar".clone(), "16000".clone(),
-                    "-c:a".clone(), "pcm_s16le".clone(), wav_path.clone(),
-                ]
-                let r: ToolResult = run_tool("ffmpeg", args)
-                if !r.ok { fail AppError { message: "ASR window extraction failed: ${std.text.trim(r.stderr)}" } }
-                let t: Transcript = transcribe_audio(wav_path.clone(), cfg.clone(), hint.clone(), json_path.clone())?
-                save_transcript_cache(json_path, t.clone())?
-                remove_quiet(wav_path)
-                t
-            },
+        let first_tr: Transcript = transcribe_range(full_wav.clone(), w.start_ms, w.end_ms, cfg.clone(), hint.clone(), asr_dir.clone(), base)?
+        let was_split: bool = window_needs_split(w, first_tr.clone())
+        let tr: Transcript = if was_split {
+            let subs: Vec<SpeechRegion> = split_asr_window(w)
+            let subtrs: Vec<Transcript> = Vec.new()
+            for sw in subs.clone() {
+                let sbase: str = "split_${sw.start_ms}_${sw.end_ms}".clone()
+                let st: Transcript = transcribe_range(full_wav.clone(), sw.start_ms, sw.end_ms, cfg.clone(), hint.clone(), asr_dir.clone(), sbase)?
+                subtrs.push(st)
+            }
+            split_count += 1
+            log(cfg.clone(), "  second-pass split dense window ${format_mmss(w.start_ms)}–${format_mmss(w.end_ms)} into ${subs.len()} windows")
+            merge_split_transcripts(subs, subtrs)
+        } else {
+            first_tr
         }
         if mut_lang == "und" && tr.language.len() > 0 && tr.language != "und" { mut_lang = tr.language.clone() }
+        // First-pass transcripts are relative to the window; split transcripts are already absolute.
+        let off: u64 = if was_split { 0u64 } else { w.start_ms }
+        let seg_base: u64 = merged_segs.len()
         for seg in tr.segments {
             let ns: AsrSegment = seg.clone()
-            ns.start_ms = seg.start_ms + w.start_ms
-            ns.end_ms = seg.end_ms + w.start_ms
+            ns.start_ms = seg.start_ms + off
+            ns.end_ms = seg.end_ms + off
             merged_segs.push(ns)
         }
         for tok in tr.tokens {
             let nt: AsrToken = tok.clone()
-            nt.start_ms = tok.start_ms + w.start_ms
-            nt.end_ms = tok.end_ms + w.start_ms
+            nt.start_ms = tok.start_ms + off
+            nt.end_ms = tok.end_ms + off
+            nt.seg = tok.seg + seg_base
             merged.push(nt)
         }
         if idx % 10 == 0 || idx == wins.len() {
             log(cfg, "  transcribed window $idx/${wins.len()}")
         }
+    }
+    if split_count > 0 {
+        log(cfg, "second-pass dense-window split applied to $split_count window(s)")
     }
     Transcript { language: mut_lang, duration_ms: total_ms, segments: merged_segs, tokens: merged }
 }
@@ -319,7 +494,7 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
     ensure_dir(work)?
     let hint: str = match cfg.from { .Some(x) => x.clone(), .None => "".clone() }
     let from_key: str = if hint.len() > 0 { hint.clone() } else { "auto".clone() }
-    let asr_key: str = hash_text("generate-asr-v1|${cfg.input}|${info.duration_ms}|${audio_stream.index}|${audio_stream.codec}|$from_key|${cfg.whisper_model}|${cfg.vad_model}|${cfg.seg_model}|${cfg.emb_model}|${cfg.tag_model}|${cfg.tag_labels}|${cfg.llm_model}|${cfg.llm_temperature}")
+    let asr_key: str = hash_text("generate-asr-v2-dense-split|${cfg.input}|${info.duration_ms}|${audio_stream.index}|${audio_stream.codec}|$from_key|${cfg.whisper_model}|${cfg.vad_model}|${cfg.seg_model}|${cfg.emb_model}|${cfg.tag_model}|${cfg.tag_labels}|${cfg.llm_model}|${cfg.llm_temperature}")
     let key_path: str = join_path(work, "asr.key")
     if path_exists(key_path.clone()) {
         let old_key: str = std.text.trim(read_text_or(key_path.clone(), "")).clone()
@@ -363,7 +538,7 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
     // v2 schema: cues carry low-confidence ASR words. Old dialogue caches (without the field)
     // are rebuilt from the cached transcript/analysis, so ASR does not need to rerun.
     let dialogue_raw: str = read_text_or(dialogue_path.clone(), "")
-    let dialogue_valid: bool = dialogue_raw.len() > 0 && dialogue_raw.contains("\"low_asr\"")
+    let dialogue_valid: bool = dialogue_raw.len() > 0 && dialogue_raw.contains("\"low_asr\"") && dialogue_raw.contains("\"segment\"")
     let cues: Vec<Cue> = if dialogue_valid {
         load_cues(dialogue_path.clone()) ?? fail AppError { message: "cached dialogue is unreadable; delete $work and retry" }
     } else {

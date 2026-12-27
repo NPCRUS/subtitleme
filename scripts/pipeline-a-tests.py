@@ -156,10 +156,12 @@ def check_forbidden(items, cues):
     return hits
 
 
-def check_structure(cues, max_cue_ms):
+def check_structure(cues, max_cue_ms, max_cue_chars=None, min_cues=None):
     errors = []
     prev_end = -1
     counts = {}
+    if min_cues is not None and len(cues) < min_cues:
+        errors.append(f"too few cues: {len(cues)} < {min_cues} (turn splitting regressed?)")
     for i, c in enumerate(cues):
         if not c["text"].strip():
             errors.append(f"cue {i + 1}: empty text")
@@ -167,6 +169,8 @@ def check_structure(cues, max_cue_ms):
             errors.append(f"cue {i + 1}: non-positive duration")
         if c["end_ms"] - c["start_ms"] > max_cue_ms:
             errors.append(f"cue {i + 1}: duration {c['end_ms'] - c['start_ms']} ms > {max_cue_ms} ms")
+        if max_cue_chars is not None and len(c["text"]) > max_cue_chars:
+            errors.append(f"cue {i + 1}: {len(c['text'])} chars > {max_cue_chars}")
         if c["start_ms"] < prev_end:
             errors.append(f"cue {i + 1}: overlaps previous cue")
         prev_end = max(prev_end, c["end_ms"])
@@ -175,6 +179,17 @@ def check_structure(cues, max_cue_ms):
     for k, n in counts.items():
         if n > MAX_DUP:
             errors.append(f"repeated cue text x{n}: {k[:60]}")
+    return errors
+
+
+def check_separate(pairs, cues):
+    errors = []
+    for a, b in pairs:
+        na, nb = norm(a), norm(b)
+        for c in cues:
+            nc = norm(c["text"])
+            if na and nb and na in nc and nb in nc:
+                errors.append(f"phrases expected in separate cues appear together: {a!r} + {b!r}")
     return errors
 
 
@@ -221,7 +236,8 @@ def run_case(case, mode, media, llm_url, env):
             errors.append(f"generate exited {proc.returncode}: {tail}")
     if wall > case.get("max_wall_s", 90):
         errors.append(f"wall {wall:.1f}s > budget {case.get('max_wall_s', 90)}s")
-    errors += check_structure(cues, case.get("max_cue_ms", 15000))
+    errors += check_structure(cues, case.get("max_cue_ms", 15000), case.get("max_cue_chars"), case.get("min_cues"))
+    errors += check_separate(case.get("separate", []), cues)
 
     live_only = mode == "mock"
     req = list(case.get("required", []))

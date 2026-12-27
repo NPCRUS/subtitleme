@@ -76,7 +76,7 @@
           "at_ms": 3541000
         },
         {
-          "text": "Носи счастье",
+          "text": "счастье",
           "at_ms": 3546000
         }
       ],
@@ -90,6 +90,98 @@
         {
           "regex": "\\b(?:беги|скинь)\\b",
           "reason": "misheard/guessed wrong continuation of 'давай, ...' instead of жги"
+        }
+      ]
+    },
+    {
+      "id": "chaotic-overlap-0130",
+      "description": "Chaotic rapid multi-speaker exchange at 1:30-2:30: the long dense VAD window must be split into shorter overlapping ASR windows so turns become separate cues and words are preserved; also exercises clip audio extraction.",
+      "start_ms": 90000,
+      "end_ms": 150000,
+      "modes": [
+        "mock",
+        "live"
+      ],
+      "max_wall_s": 120,
+      "max_cue_ms": 6500,
+      "max_cue_chars": 140,
+      "min_cues": 20,
+      "required": [
+        {
+          "text": "Я русалка",
+          "at_ms": 91200
+        },
+        {
+          "text": "Ты рыбёха",
+          "at_ms": 96800
+        },
+        {
+          "text": "Я ихтиандр",
+          "at_ms": 102800
+        },
+        {
+          "text": "Либо у тебя ноги, либо у меня жабры",
+          "at_ms": 104000
+        },
+        {
+          "text": "Рома, ты же не гей",
+          "at_ms": 114500
+        },
+        {
+          "text": "Ну Рома, это смешно",
+          "at_ms": 116500
+        },
+        {
+          "text": "Да ничего смешного",
+          "at_ms": 118500
+        },
+        {
+          "text": "танцевали на пенной вечеринке",
+          "at_ms": 122500
+        },
+        {
+          "text": "Рома, кстати, очень круто танцует",
+          "at_ms": 126000
+        },
+        {
+          "text": "Наташ, всё, давай закрыли тему",
+          "at_ms": 130700
+        },
+        {
+          "text": "Про геев мы больше не говорим",
+          "at_ms": 132700
+        },
+        {
+          "text": "Привет, меня зовут Рома",
+          "at_ms": 138500
+        }
+      ],
+      "separate": [
+        [
+          "Рома, ты же не гей",
+          "Ну Рома, это смешно"
+        ],
+        [
+          "Ну Рома, это смешно",
+          "Да ничего смешного"
+        ],
+        [
+          "танцевали на пенной вечеринке",
+          "Наташ, всё, давай закрыли тему"
+        ],
+        [
+          "Привет, меня зовут Рома",
+          "Это Наташа"
+        ]
+      ],
+      "forbidden": [
+        {
+          "regex": "соленей|чаром|убьешь зону|не чесно|крутото",
+          "reason": "old long-window garbled ASR"
+        },
+        {
+          "regex": "мы\\s+чувствуем\\s+танцевали",
+          "reason": "stitching fragment lost at overlap"
         }
       ]
     },

@@ -530,8 +530,8 @@ int32_t sm_transcribe(const char *wav_path, const char *whisper_model,
             if (t1 < t0) t1 = t0;
             if (!first_tok) sb_putn(&out, ",", 1);
             first_tok = 0;
-            sb_fmt(&out, "{\"start_ms\":%lld,\"end_ms\":%lld,\"p\":%.4f,\"text\":",
-                   (long long)t0, (long long)t1, (double)td.p);
+            sb_fmt(&out, "{\"start_ms\":%lld,\"end_ms\":%lld,\"p\":%.4f,\"seg\":%d,\"text\":",
+                   (long long)t0, (long long)t1, (double)td.p, i);
             sb_json_str(&out, text);
             sb_putn(&out, "}", 1);
         }

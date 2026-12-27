@@ -58,6 +58,7 @@ pub struct AsrToken {
     pub start_ms: u64,
     pub end_ms: u64,
     pub p: f64,
+    pub seg: u64,
     pub text: str,
 }
 

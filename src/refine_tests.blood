@@ -166,3 +166,18 @@ test "focused pass fixes a misheard word after давай without touching the r
         assert res.cues[0].start_ms == 0 && res.cues[0].end_ms == 1000
     }
 }
+
+test "focused majority vote picks consensus and breaks ties toward repair" {
+    let r1 = FocusedReply { ok: true, best: "скинь".clone(), text: "Ну, ребята, давай, скинь!".clone() }
+    let r2 = FocusedReply { ok: true, best: "жги".clone(), text: "Ну, ребята, давай, жги!".clone() }
+    let r3 = FocusedReply { ok: true, best: "жги".clone(), text: "Ну, ребята, давай, жги!".clone() }
+    let replies: Vec<FocusedReply> = Vec.new()
+    replies.push(r1.clone()); replies.push(r2.clone()); replies.push(r3.clone())
+    assert pick_focused_majority(replies, "скинь".clone()).best == "жги"
+    let all_same: Vec<FocusedReply> = Vec.new()
+    all_same.push(r1.clone()); all_same.push(r1.clone()); all_same.push(r1.clone())
+    assert pick_focused_majority(all_same, "скинь".clone()).best == "скинь"
+    let tie: Vec<FocusedReply> = Vec.new()
+    tie.push(r1.clone()); tie.push(r2.clone())
+    assert pick_focused_majority(tie, "скинь".clone()).best == "жги"
+}

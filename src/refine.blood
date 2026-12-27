@@ -392,7 +392,8 @@ pub fn low_confidence_total(cues: Vec<Cue>) -> u64 {
 
 // ---------- focused low-confidence review ----------
 
-pub const FOCUS_PROMPT_VERSION: str = "focus-v2"
+pub const FOCUS_PROMPT_VERSION: str = "focus-v3"
+pub const FOCUS_SAMPLES: u64 = 3
 /// Focused colloquial-slot review only applies to strongly uncertain words.
 pub const FOCUS_MAX_PROB: f64 = 0.40
 
@@ -572,33 +573,64 @@ fn save_focused_cache(path: str, r: FocusedReply) -> () needs { std.sys.Fs } {
     try { std.sys.Fs.write_atomic(path, std.json.encode_pretty<FocusedCacheDoc>(doc))? } catch { _ => () }
 }
 
+fn call_focused_llm(system: str, user: str, cfg: Config) -> FocusedReply needs { LlmBackend } {
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(system_msg(system))
+    msgs.push(user_msg(user))
+    let req: ChatRequest = ChatRequest { messages: msgs, temperature: 0.0, max_tokens: cfg.llm_max_tokens, json_mode: cfg.llm_json_mode }
+    let resp_opt: Option<ChatResponse> = try { .Some(LlmBackend.complete(req)?) } catch { _ => .None }
+    match resp_opt {
+        .Some(resp) => {
+            if resp.finish_reason == "length" {
+                FocusedReply { ok: false, best: "", text: "" }
+            } else {
+                parse_focused_reply(resp.content)
+            }
+        },
+        .None => FocusedReply { ok: false, best: "", text: "" },
+    }
+}
+
+/// Majority vote over a few deterministic samples; ties prefer a changed repair over keeping the
+/// uncertain ASR word (the call only runs for strongly low-confidence words).
+pub fn pick_focused_majority(replies: Vec<FocusedReply>, flagged_word: str) -> FocusedReply {
+    if replies.len() == 0 { return FocusedReply { ok: false, best: "", text: "" } }
+    let fw: str = norm_low_word(flagged_word)
+    let changed_idx: u64 = 999999u64
+    for i in 0..replies.len() {
+        let w: str = norm_low_word(replies[i].best.clone())
+        if w != fw && changed_idx == 999999u64 { changed_idx = i }
+        let cnt: u64 = 0
+        for j in 0..replies.len() {
+            if norm_low_word(replies[j].best.clone()) == w { cnt += 1 }
+        }
+        if cnt >= 2u64 { return replies[i].clone() }
+    }
+    if changed_idx < replies.len() { return replies[changed_idx].clone() }
+    replies[0].clone()
+}
+
 fn review_focused_cue(cue: Cue, flagged: LowAsrWord, before: Vec<Cue>, after: Vec<Cue>,
                       source_lang: str, cfg: Config, focus_dir: str) -> str needs { LlmBackend, std.sys.Fs } {
     let system: str = focused_system_prompt(source_lang.clone())
     let user: str = focused_user_prompt(cue.clone(), before, after, flagged.clone(), source_lang)
-    // Focused repair is a narrow, factual decision: run it deterministically at temperature 0.
+    // Focused repair is a narrow, factual decision: sample deterministically at temperature 0,
+    // majority-vote the chosen word, and cache the winning reply.
     let key: str = hash_text("$FOCUS_PROMPT_VERSION|${cfg.llm_model}|temp=0|$system|$user")
     let cache_path: str = join_path(focus_dir, "$key.json")
     let reply: FocusedReply = match load_focused_cache(cache_path.clone()) {
         .Some(r) => r,
         .None => {
-            let msgs: Vec<ChatMessage> = Vec.new()
-            msgs.push(system_msg(system))
-            msgs.push(user_msg(user))
-            let req: ChatRequest = ChatRequest { messages: msgs, temperature: 0.0, max_tokens: cfg.llm_max_tokens, json_mode: cfg.llm_json_mode }
-            let resp_opt: Option<ChatResponse> = try { .Some(LlmBackend.complete(req)?) } catch { _ => .None }
-            match resp_opt {
-                .Some(resp) => {
-                    if resp.finish_reason == "length" {
-                        FocusedReply { ok: false, best: "", text: "" }
-                    } else {
-                        let r: FocusedReply = parse_focused_reply(resp.content)
-                        if r.ok { save_focused_cache(cache_path, r.clone()) }
-                        r
-                    }
-                },
-                .None => FocusedReply { ok: false, best: "", text: "" },
+            let replies: Vec<FocusedReply> = Vec.new()
+            let s_idx: u64 = 0
+            while s_idx < FOCUS_SAMPLES {
+                let r: FocusedReply = call_focused_llm(system.clone(), user.clone(), cfg.clone())
+                if r.ok { replies.push(r) }
+                s_idx += 1
             }
+            let picked: FocusedReply = pick_focused_majority(replies, flagged.text.clone())
+            if picked.ok { save_focused_cache(cache_path, picked.clone()) }
+            picked
         },
     }
     validate_focused_reply(cue.source.clone(), flagged.text.clone(), reply)

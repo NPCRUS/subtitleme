@@ -53,6 +53,9 @@ pub fn build_cues_from_transcript(tr: Transcript, analysis: AudioAnalysis) -> Ve
     let cur_word_p: f64 = 1.0
     let cur_word_has: bool = false
     let cur_low: Vec<LowAsrWord> = Vec.new()
+    let segs: Vec<AsrSegment> = tr.segments.clone()
+    let cur_seg: u64 = 0
+    let cur_seg_set: bool = false
 
     if tr.tokens.len() > 0 {
         for tok in tr.tokens {
@@ -61,6 +64,7 @@ pub fn build_cues_from_transcript(tr: Transcript, analysis: AudioAnalysis) -> Ve
             if raw.len() == 0 { continue }
             let clean_tok: str = replace_all(raw, "\n", " ")
             let word_start: bool = clean_tok.starts_with(" ")
+            let tok_seg: u64 = tok.seg
             if cur_tok_count > 0 {
                 let gap: u64 = if tok.start_ms > cur_end { tok.start_ms - cur_end } else { 0 }
                 let duration: u64 = if cur_end > cur_start { cur_end - cur_start } else { 0 }
@@ -68,21 +72,23 @@ pub fn build_cues_from_transcript(tr: Transcript, analysis: AudioAnalysis) -> Ve
                 let ended: bool = ends_sentence(cur_text)
                 let tok_spk: str = dominant_speaker(analysis, tok.start_ms, tok.end_ms) ?? "".clone()
                 // Never split inside a word: subword tokens without a leading space continue the current word.
-                // At a real word start, split on sentence end, long pause, speaker change, or size limits.
-                // Without spaces (e.g. Chinese), only sentence punctuation or hard limits create a boundary.
+                // At a real word start, split on Whisper segment/turn boundary, sentence end, long pause,
+                // speaker change, or size limits. Without spaces (e.g. Chinese), only punctuation or hard limits.
+                let seg_changed: bool = word_start && cur_seg_set && segs.len() > 0 && tok_seg != cur_seg
                 let speaker_changed: bool = word_start && cur_speaker.len() > 0 && tok_spk.len() > 0 && tok_spk != cur_speaker && duration > 800
-                let split: bool = (word_start && ((ended && (gap > 400 || duration > 1500 || width >= 20)) || gap > 1200 || duration > 6500 || width >= 76)) || speaker_changed || width >= 88
+                let split: bool = (word_start && ((ended && (gap > 400 || duration > 1500 || width >= 20)) || gap > 1200 || duration > 6500 || width >= 76)) || seg_changed || speaker_changed || width >= 88
                 if split {
                     record_low_word(mut cur_low, cur_word.clone(), cur_word_p, cur_word_has)
                     cur_word.clear()
                     cur_word_p = 1.0
                     cur_word_has = false
-                    flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out, cur_low.clone())
+                    flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out, cur_low.clone(), cur_seg)
                     cur_low.clear()
                     cur_text.clear()
                     cur_tok_count = 0
                     cur_start = 0
                     cur_end = 0
+                    cur_seg_set = false
                 }
             }
             // Track word-level ASR confidence (subword tokens join until whitespace/punctuation).
@@ -110,22 +116,27 @@ pub fn build_cues_from_transcript(tr: Transcript, analysis: AudioAnalysis) -> Ve
             if cur_tok_count == 0 {
                 cur_start = tok.start_ms
                 cur_speaker = dominant_speaker(analysis, tok.start_ms, tok.end_ms) ?? "".clone()
+                cur_seg = tok_seg
+                cur_seg_set = segs.len() > 0
             }
             cur_end = if tok.end_ms > cur_end { tok.end_ms } else { cur_end }
             cur_tok_count += 1
         }
         if cur_tok_count > 0 {
             record_low_word(mut cur_low, cur_word.clone(), cur_word_p, cur_word_has)
-            flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out, cur_low.clone())
+            flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out, cur_low.clone(), cur_seg)
         }
     } else {
         // Segment fallback when no token timestamps are available.
+        let seg_i: u64 = 0
         for seg in tr.segments {
             let txt: str = collapse_spaces(strip_markup(seg.text))
             if !has_word_chars(txt) { continue }
             let spk: str = dominant_speaker(analysis, seg.start_ms, seg.end_ms) ?? "UNKNOWN".clone()
             out.push(new_cue(next_id, seg.start_ms, seg.end_ms, txt))
             out[next_id - 1].speaker = spk
+            out[next_id - 1].segment = seg_i
+            seg_i += 1
             next_id += 1
         }
     }
@@ -140,7 +151,7 @@ pub fn merge_dangling_cues(cues: Vec<Cue>) -> Vec<Cue> {
     for c in cues {
         let txt: str = std.text.trim_start(c.source).clone()
         let starts_mid: bool = starts_mid_sentence(txt.clone())
-        if out.len() > 0 && starts_mid && c.keep {
+        if out.len() > 0 && starts_mid && c.keep && c.segment == out[out.len() - 1].segment {
             let i: u64 = out.len() - 1
             let prev_w: u64 = display_width(out[i].source)
             let add_w: u64 = display_width(txt.clone())
@@ -179,7 +190,7 @@ priv fn record_low_word(mut low: Vec<LowAsrWord>, word: str, min_p: f64, has: bo
     }
 }
 
-priv fn flush_b1_cue(text: str, start_ms: u64, end_ms: u64, speaker_hint: str, analysis: AudioAnalysis, mut next_id: u64, mut out: Vec<Cue>, low: Vec<LowAsrWord>) {
+priv fn flush_b1_cue(text: str, start_ms: u64, end_ms: u64, speaker_hint: str, analysis: AudioAnalysis, mut next_id: u64, mut out: Vec<Cue>, low: Vec<LowAsrWord>, segment: u64) {
     let txt: str = collapse_spaces(strip_markup(text))
     if !has_word_chars(txt) { return }
     let mut_end: u64 = if end_ms > start_ms + 300 { end_ms } else { start_ms + 900 }
@@ -187,6 +198,7 @@ priv fn flush_b1_cue(text: str, start_ms: u64, end_ms: u64, speaker_hint: str, a
     let c: Cue = new_cue(next_id, start_ms, mut_end, txt)
     c.speaker = spk
     c.low_asr = low.clone()
+    c.segment = segment
     out.push(c)
     next_id += 1
 }

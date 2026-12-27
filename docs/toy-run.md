@@ -33,6 +33,14 @@ After adding Pipeline A regression tests (`tests/pipeline-a/`), the known 59:10 
 - **translate** rebuilt context (15,764 B) + target brief (9,869 B) from the corrected source; 1362 EN cues, 0 missing, 27 long; cue 877 is **`Come on, guys, let's go, light it up!`**; output `Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt`.
 - **mux** rerun (`--lang en --default-track --overwrite` from source, then `--lang ru --in-place`): final `Gor`ko_2013_BDRip_by_Dalemake.en.mkv` verified with mpeg4 video, ac3 audio, `subrip eng` “SubtitleMe English” default=1 and `subrip rus` “SubtitleMe Russian” default=0; duration 6043.172 s; source MKV still 2 streams and untouched. Both embedded tracks round-trip the corrected line; `scripts/pipeline-a-tests.sh --mode live` passes all 4 cases (`zhgi-low-confidence` 4/4 required, 0 forbidden).
 
+### Dense-window ASR split + per-turn cues (Dec 27)
+
+The 1:30–2:30 rapid multi-speaker scene was previously one 25s chaotic window chopped into arbitrary 4–5s cues with lost/garbled words and no turn clarity. Changes:
+
+- Dense long windows are re-transcribed as balanced ~8–10 s sub-windows with 1 s overlap; Whisper segments are assigned by midpoint core and stitched without token-level boundary loss. Full toy rerun reused cached first-pass windows: **18 windows split**, **1543 kept / 193 dropped** cues (more cues from segment boundaries), 20 refinement chunks/0 fallbacks, focused review 2 cues/1 changed. Source `.ru.srt` has 1543 cues; around 1:30–2:30 it now has short per-turn cues without labels/dashes (e.g. `Ну, когда мы с Ильиняшей пошли...`, `Ром, ну ты же не гей!`, `Чего ты обижаешься?`, `Ну Ром, это смешно!`, `Да ничё смешного!`, `Мне кажется, это смешная история.`, `Мы с Стэмом танцевали на пенной вечеринке.`, `Рома, кстати, очень круто танцует.`, `Наташа, всё, давай закрыли тему.`, `Про геев мы больше не говорим.`, `Хватит.`).
+- `translate --to en` rebuilt context 15,610 B + brief 12,223 B: 1543 EN cues, 0 missing, 15 long; `00:01:54,080 --> 00:01:55,170` → `Rom, come on, you're not gay!`; `00:59:09,146 --> 00:59:13,066` → `Come on, guys, let's go, light it up!`.
+- Final `Gor`ko_2013_BDRip_by_Dalemake.en.mkv` remuxed and verified: mpeg4 + ac3, 1543-cue `subrip eng` “SubtitleMe English” default=1 and `subrip rus` “SubtitleMe Russian” default=0 in both extracted tracks; source untouched. Pipeline A now includes `chaotic-overlap-0130` (1:30–2:30 cut extracted on demand) plus all prior cases; live 5/5 and mock 4/4 pass.
+
 The sections below document the earlier combined-pipeline runs (Dec 26) that established the ASR/refinement/fix findings and are kept as the historical record.
 
 ## Earlier combined-pipeline dry run (superseded CLI)
