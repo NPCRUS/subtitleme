@@ -121,15 +121,15 @@ One key file per target; changing target only affects that target folder; `--ref
 ```sh
 ./subtitleme burn <video.mkv> <primary.srt> <secondary.srt> \
   [--langs <primary>,<secondary>] [-o out.mkv] [--overwrite] \
-  [--primary-size 18] [--secondary-size 14] [--bottom-margin 8] [--gap 4]
+  [--primary-size 18] [--secondary-size 14] [--bottom-margin 8]
 ```
 
-- **Primary** subtitles are rendered at the bottom; **secondary** subtitles are stacked above them with smaller fonts. Output has **no soft subtitle tracks**.
+- **Primary** subtitles are rendered at the bottom; **secondary** subtitles are stacked above them with smaller fonts using one combined ASS script. libass collision stacking adapts the gap to the actual rendered primary height (compact for one-line cues, higher for two-line cues). Output has **no soft subtitle tracks**.
 - Accepts `.srt`, `.ass`/`.ssa`, `.vtt` inputs (non-SRT converted to staged SRT via ffmpeg first).
 - Re-encodes video with `libx264` (`veryfast`, CRF 20) and copies audio streams; MKV only. Writes a temp file, verifies streams/duration/H.264/absence of soft subtitles, then atomically publishes; source video is untouched.
 - Font auto-selects `Noto Sans CJK SC` when either language/subtitle contains CJK (also covers Cyrillic/Latin), else `DejaVu Sans`.
 - Default output `<video-stem>.<primary>.<secondary>.burn.mkv` when `--langs` is given, else `<video-stem>.burn.mkv`.
-- Layout calibration: `scripts/burn-calibration.sh <video> <primary.srt> <secondary.srt> [seconds ...]` renders stills with the same style defaults without encoding the full film.
+- Layout calibration: `scripts/burn-calibration.sh <video> <primary.srt> <secondary.srt> [seconds ...]` renders stills from the combined ASS with the same style defaults without encoding the full film.
 
 ## Backend and providers
 

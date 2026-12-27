@@ -35,16 +35,67 @@ pub fn burn_font_family(cfg: Config, primary_text: str, secondary_text: str) -> 
     }
 }
 
-/// Bottom margin of the secondary band in libass style units, leaving room for two primary lines.
-pub fn burn_secondary_margin(cfg: Config) -> u64 {
-    cfg.burn_bottom_margin + cfg.burn_primary_size * 2u64 + cfg.burn_gap
+/// ASS script coordinates use a fixed 288-line base so calibrated font sizes stay consistent
+/// across resolutions; width preserves the source aspect ratio.
+pub fn burn_play_res_x(width: u64, height: u64) -> u64 {
+    if width == 0 || height == 0 { return 512u64 }
+    let x: u64 = (288u64 * width + height / 2u64) / height
+    if x < 1u64 { 1u64 } else { x }
 }
 
-pub fn burn_filter_graph(cfg: Config, font: str) -> str {
-    let pstyle: str = "FontName=$font,FontSize=${cfg.burn_primary_size},Outline=1.0,Shadow=0,Alignment=2,MarginV=${cfg.burn_bottom_margin},MarginL=12,MarginR=12,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1"
-    let sm: u64 = burn_secondary_margin(cfg.clone())
-    let sstyle: str = "FontName=$font,FontSize=${cfg.burn_secondary_size},Outline=0.9,Shadow=0,Alignment=2,MarginV=$sm,MarginL=12,MarginR=12,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1"
-    "subtitles=primary.srt:force_style='$pstyle',subtitles=secondary.srt:force_style='$sstyle'".clone()
+fn burn_two(n: u64) -> str {
+    if n < 10u64 { "0${n}".clone() } else { "${n}".clone() }
+}
+
+pub fn burn_ass_time(ms: u64) -> str {
+    let cs: u64 = (ms / 10u64) % 100u64
+    let total_s: u64 = ms / 1000u64
+    let s: u64 = total_s % 60u64
+    let total_m: u64 = total_s / 60u64
+    let m: u64 = total_m % 60u64
+    let h: u64 = total_m / 60u64
+    "$h:${burn_two(m)}:${burn_two(s)}.${burn_two(cs)}".clone()
+}
+
+pub fn burn_ass_escape(raw: str) -> str {
+    // Escape ASS syntax, then convert newlines and common SRT inline tags.
+    let s: str = replace_all(raw, "\r", "")
+    let s1: str = replace_all(s, "\\", "\\\\")
+    let s2: str = replace_all(s1, "{", "\\{")
+    let s3: str = replace_all(s2, "}", "\\}")
+    let s4: str = replace_all(s3, "\n", "\\N")
+    let s5: str = replace_all(s4, "<i>", "{\\i1}")
+    let s6: str = replace_all(s5, "</i>", "{\\i0}")
+    let s7: str = replace_all(s6, "<b>", "{\\b1}")
+    let s8: str = replace_all(s7, "</b>", "{\\b0}")
+    let s9: str = replace_all(s8, "<u>", "{\\u1}")
+    replace_all(s9, "</u>", "{\\u0}")
+}
+
+fn burn_ass_event(c: Cue, style: str) -> str {
+    let text: str = burn_ass_escape(c.source.clone())
+    "Dialogue: 0,${burn_ass_time(c.start_ms)},${burn_ass_time(c.end_ms)},$style,,0,0,0,,$text\n".clone()
+}
+
+/// Builds one ASS script containing both languages. Both styles share the same bottom anchor, so
+/// libass collision avoidance stacks secondary directly above the actual rendered primary height
+/// (tight on one-line cues, higher on two-line cues). Primary events are listed first so they own
+/// the bottom slot.
+pub fn burn_ass_script(cfg: Config, font: str, play_res_x: u64, play_res_y: u64,
+                       primary: Vec<Cue>, secondary: Vec<Cue>) -> str {
+    let out: str = std.text.with_capacity((primary.len() + secondary.len()) * 120u64 + 2048u64)
+    out.push("[Script Info]\nScriptType: v4.00+\nPlayResX: $play_res_x\nPlayResY: $play_res_y\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n")
+    out.push("[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
+    out.push("Style: Primary,$font,${cfg.burn_primary_size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1.0,0,2,12,12,${cfg.burn_bottom_margin},1\n")
+    out.push("Style: Secondary,$font,${cfg.burn_secondary_size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0.9,0,2,12,12,${cfg.burn_bottom_margin},1\n")
+    out.push("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+    for c in primary {
+        out.push(burn_ass_event(c, "Primary".clone()))
+    }
+    for c in secondary {
+        out.push(burn_ass_event(c, "Secondary".clone()))
+    }
+    out
 }
 
 fn burn_abs(path: str) -> str needs { std.sys.FsSys } fails { AppError } {
@@ -85,6 +136,24 @@ fn probe_video_codec(path: str) -> str needs { std.sys.Process } {
     ]
     let r: ToolResult = run_tool("ffprobe".clone(), args)
     if r.ok { std.text.trim(r.stdout).clone() } else { "".clone() }
+}
+
+fn probe_video_size(path: str) -> Option<(u64, u64)> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-v".clone(), "error".clone(), "-select_streams".clone(), "v:0".clone(),
+        "-show_entries".clone(), "stream=width,height".clone(), "-of".clone(), "csv=p=0:s=x".clone(),
+        path.clone(),
+    ]
+    let r: ToolResult = run_tool("ffprobe".clone(), args)
+    if !r.ok { return .None }
+    let parts: Vec<str> = std.text.trim(r.stdout).split("x")
+    if parts.len() < 2 { return .None }
+    let w_opt: Option<u64> = parse_digits(std.text.trim(parts[0]).clone())
+    let h_opt: Option<u64> = parse_digits(std.text.trim(parts[1]).clone())
+    match (w_opt, h_opt) {
+        (.Some(w), .Some(h)) => if w > 0u64 && h > 0u64 { .Some((w, h)) } else { .None },
+        _ => .None,
+    }
 }
 
 pub fn preflight_burn(cfg: Config) -> Option<str> needs { std.sys.Fs } {
@@ -129,11 +198,18 @@ pub fn run_burn(cfg: Config) -> () needs { std.sys.FsSys, std.sys.Fs, std.sys.Pr
         log(cfg.clone(), "burn warning: secondary subtitles end at ${format_mmss(secondary_end)}, beyond video ${format_mmss(info.duration_ms)}")
     }
 
+    let video_abs: str = burn_abs(video.clone())?
+    let (vw, vh) = match probe_video_size(video_abs.clone()) {
+        .Some(x) => x,
+        .None => fail error("cannot determine video dimensions for burn-in: $video"),
+    }
+    let prx: u64 = burn_play_res_x(vw, vh)
     let p_text: str = read_text_req(primary_staged.clone())?
     let s_text: str = read_text_req(secondary_staged.clone())?
     let font: str = burn_font_family(cfg.clone(), p_text, s_text)
-    let vf: str = burn_filter_graph(cfg.clone(), font.clone())
-    let video_abs: str = burn_abs(video.clone())?
+    let ass: str = burn_ass_script(cfg.clone(), font.clone(), prx, 288u64, primary_cues.clone(), secondary_cues.clone())
+    write_text_atomic(join_path(stage.clone(), "burn.ass"), ass)?
+    let vf: str = "ass=burn.ass".clone()
     let tmp_abs: str = "$out_abs.subtitleme.tmp.mkv".clone()
     remove_quiet(tmp_abs.clone())
     let args: Vec<str> = [
@@ -151,7 +227,7 @@ pub fn run_burn(cfg: Config) -> () needs { std.sys.FsSys, std.sys.Fs, std.sys.Pr
         tmp_abs.clone(),
     ]
     log(cfg.clone(), "burn: ${file_name(video.clone())} + primary ${file_name(primary.clone())} (${primary_cues.len()} cues) + secondary ${file_name(secondary.clone())} (${secondary_cues.len()} cues)")
-    log(cfg.clone(), "burn: rendering with $font (primary ${cfg.burn_primary_size}, secondary ${cfg.burn_secondary_size}; re-encoding video, copying audio)...")
+    log(cfg.clone(), "burn: rendering with $font (primary ${cfg.burn_primary_size}, secondary ${cfg.burn_secondary_size}; auto-stacked; re-encoding video, copying audio)...")
     let r: ToolResult = run_tool_in(stage.clone(), "ffmpeg".clone(), args)
     if !r.ok {
         remove_quiet(tmp_abs.clone())

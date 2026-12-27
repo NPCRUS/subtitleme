@@ -107,18 +107,27 @@ ffprobe -v error -show_entries stream=codec_name,width,height -of compact "$SMOK
 [ "$EMB_SUM" = "$(sha256sum "$SMOKE/synth-embedded.mkv" | awk '{print $1}')" ] || { echo "preview modified source!"; exit 1; }
 
 
-echo "== burn: two subtitle languages -> re-encoded MKV with burned bands"
-ffmpeg -v error -y -f lavfi -i "color=c=black:s=640x360:r=24:d=4" -f lavfi -i "anullsrc=r=48000:cl=mono" -t 4 \
+echo "== burn: two subtitle languages -> re-encoded MKV with auto-stacked bands"
+ffmpeg -v error -y -f lavfi -i "color=c=black:s=640x360:r=24:d=6" -f lavfi -i "anullsrc=r=48000:cl=mono" -t 6 \
   -c:v libx264 -preset ultrafast -crf 30 -pix_fmt yuv420p -c:a aac -shortest "$SMOKE/burnsrc.mkv"
 cat > "$SMOKE/burn-primary.srt" <<'EOF2'
 1
-00:00:00,000 --> 00:00:04,000
+00:00:00,000 --> 00:00:03,000
 PRIMARY LINE
+
+2
+00:00:03,000 --> 00:00:06,000
+PRIMARY LINE ONE
+PRIMARY LINE TWO
 
 EOF2
 cat > "$SMOKE/burn-secondary.srt" <<'EOF2'
 1
-00:00:00,000 --> 00:00:04,000
+00:00:00,000 --> 00:00:03,000
+SECONDARY LINE
+
+2
+00:00:03,000 --> 00:00:06,000
 SECONDARY LINE
 
 EOF2
@@ -133,35 +142,55 @@ grep -q 'codec_name=h264|codec_type=video' "$SMOKE/burn-probe.txt" || { cat "$SM
 if ./subtitleme burn "$SMOKE/burnsrc.mkv" "$SMOKE/burn-primary.srt" "$SMOKE/burn-secondary.srt" --output "$SMOKE/synth.en.zh-Hans.burn.mkv" > "$SMOKE/burn-again.log" 2>&1; then
   echo "burn should refuse an existing output without --overwrite"; exit 1
 fi
-ffmpeg -v error -y -ss 1 -i "$SMOKE/burnsrc.mkv" -frames:v 1 -f rawvideo -pix_fmt rgb24 "$SMOKE/burn-src.rgb"
-ffmpeg -v error -y -ss 1 -i "$SMOKE/synth.en.zh-Hans.burn.mkv" -frames:v 1 -f rawvideo -pix_fmt rgb24 "$SMOKE/burn-out.rgb"
-python3 - "$SMOKE/burn-src.rgb" "$SMOKE/burn-out.rgb" <<'PYEOF'
-import sys
+for t in 1 4; do
+  ffmpeg -v error -y -ss "$t" -i "$SMOKE/burnsrc.mkv" -frames:v 1 -f rawvideo -pix_fmt rgb24 "$SMOKE/burn-src-$t.rgb"
+  ffmpeg -v error -y -ss "$t" -i "$SMOKE/synth.en.zh-Hans.burn.mkv" -frames:v 1 -f rawvideo -pix_fmt rgb24 "$SMOKE/burn-out-$t.rgb"
+done
+python3 - "$SMOKE" <<'PYEOF'
+import os, sys
+smoke = sys.argv[1]
 w, h = 640, 360
-def load(p):
-    b = open(p, "rb").read()
-    return b
-def white_bands(b):
-    bottom = middle = 0
+def load(name):
+    return open(os.path.join(smoke, name), "rb").read()
+def bands(b):
+    rows = []
     for y in range(h):
+        cnt = 0
         for x in range(w):
             i = (y * w + x) * 3
             r, g, bl = b[i], b[i+1], b[i+2]
             if r > 225 and g > 225 and bl > 225:
-                if y >= int(h * 0.90):
-                    bottom += 1
-                elif int(h * 0.68) <= y < int(h * 0.90):
-                    middle += 1
-    return middle, bottom
-src = load(sys.argv[1])
-out = load(sys.argv[2])
-sm, sb = white_bands(src)
-om, ob = white_bands(out)
-if sm + sb != 0:
-    raise SystemExit(f"source black frame unexpectedly has white pixels: {sm}, {sb}")
-if om < 20 or ob < 20:
-    raise SystemExit(f"burned bands missing (secondary={om}, primary={ob})")
-print(f"burn bands ok: secondary_band={om} primary_band={ob}")
+                cnt += 1
+        if cnt >= 2:
+            rows.append(y)
+    groups = []
+    for y in rows:
+        if not groups or y > groups[-1][-1] + 1:
+            groups.append([y])
+        else:
+            groups[-1].append(y)
+    return [(g[0], g[-1]) for g in groups]
+def check(t, expect_groups):
+    src = load(f"burn-src-{t}.rgb")
+    out = load(f"burn-out-{t}.rgb")
+    if bands(src):
+        raise SystemExit(f"source black frame at {t}s unexpectedly has white rows: {bands(src)}")
+    groups = bands(out)
+    if len(groups) != expect_groups:
+        raise SystemExit(f"expected {expect_groups} text bands at {t}s, got {groups}")
+    secondary = groups[0]
+    first_primary_line = groups[1]
+    gap = first_primary_line[0] - secondary[1] - 1
+    if gap < 0:
+        raise SystemExit(f"overlapping subtitle bands at {t}s: {groups}")
+    if gap > 22:
+        raise SystemExit(f"gap too large at {t}s ({gap}px): {groups}")
+    return secondary, groups, gap
+s1, gs1, g1 = check(1, 2)   # one primary line: secondary + primary
+s4, gs4, g4 = check(4, 3)   # two primary lines: secondary + primary line 1 + primary line 2
+if s4[0] >= s1[0] - 5:
+    raise SystemExit(f"two-line primary did not push secondary upward: {s1} vs {s4}")
+print(f"burn bands ok: single-line gap={g1}px, two-line gap={g4}px; secondary moved from y={s1[0]} to y={s4[0]}")
 PYEOF
 
 echo

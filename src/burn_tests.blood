@@ -1,28 +1,32 @@
 namespace subtitleme
 
-test "burn output naming, font choice and layout defaults" {
+test "burn output naming, font choice and combined ASS layout" {
     let cfg = default_config()
     cfg.input = "movies/Film.mkv".clone()
     cfg.language = "ru".clone()
     cfg.language2 = "zh-Hans".clone()
     assert burn_output_mkv(cfg) == "movies/Film.ru.zh-Hans.burn.mkv"
-    assert burn_secondary_margin(cfg) == 48
+    assert burn_play_res_x(688, 384) == 516
     let font = burn_font_family(cfg, "Привет".clone(), "你好".clone())
     assert font == "Noto Sans CJK SC"
-    let vf = burn_filter_graph(cfg, font.clone())
-    assert vf.contains("subtitles=primary.srt")
-    assert vf.contains("subtitles=secondary.srt")
-    assert vf.contains("FontSize=18")
-    assert vf.contains("FontSize=14")
-    assert vf.contains("MarginV=8")
-    assert vf.contains("MarginV=48")
+    let primary: Vec<Cue> = Vec.new()
+    primary.push(new_cue(1, 0, 2000, "Привет,\n<i>мир</i>!".clone()))
+    let secondary: Vec<Cue> = Vec.new()
+    secondary.push(new_cue(2, 1000, 3000, "你好".clone()))
+    let ass = burn_ass_script(cfg, font.clone(), 516, 288, primary, secondary)
+    assert ass.contains("PlayResX: 516")
+    assert ass.contains("PlayResY: 288")
+    assert ass.contains("Style: Primary,Noto Sans CJK SC,18,")
+    assert ass.contains("Style: Secondary,Noto Sans CJK SC,14,")
+    assert ass.contains("Dialogue: 0,0:00:00.00,0:00:02.00,Primary,,0,0,0,,Привет,\\N{\\i1}мир{\\i0}!")
+    assert ass.contains("Dialogue: 0,0:00:01.00,0:00:03.00,Secondary,,0,0,0,,你好")
+    let p_pos = find_opt(ass.clone(), ",Primary,,")
+    let s_pos = find_opt(ass.clone(), ",Secondary,,")
+    assert p_pos.is_some() && s_pos.is_some()
+    assert (p_pos ?? 0) < (s_pos ?? 0)
+    assert burn_ass_time(3723456) == "1:02:03.45"
     let cfg2 = default_config()
     cfg2.input = "film.mkv".clone()
     assert burn_output_mkv(cfg2) == "film.burn.mkv"
     assert burn_font_family(cfg2, "Hello".clone(), "Привет".clone()) == "DejaVu Sans"
-    cfg2.burn_primary_size = 16
-    cfg2.burn_secondary_size = 12
-    cfg2.burn_bottom_margin = 6
-    cfg2.burn_gap = 5
-    assert burn_secondary_margin(cfg2) == 43
 }

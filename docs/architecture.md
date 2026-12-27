@@ -94,14 +94,14 @@ final.json
 ```text
 video.mkv + primary.srt + secondary.srt
   → validate inputs / convert .ass/.ssa/.vtt to staged SRT (ffmpeg)
-  → burn primary (bottom) + secondary (above) with chained libass `subtitles` filters
+  → generate one combined ASS (Primary bottom, Secondary above) and render via libass `ass` filter
   → libx264 re-encode + audio stream copy (MKV)
   → verify H.264, stream inventory, duration, no soft subtitle tracks
   → atomic publish (temp file → rename)
 ```
 
 - No `AudioIntel`, no `LlmBackend`, no network; only ffmpeg/ffprobe + filesystem. Same service isolation as `mux`.
-- Defaults: primary font 18 at bottom (`MarginV=8`), secondary font 14 above (`MarginV = bottom_margin + 2*primary_size + gap`, gap 4 ⇒ 48), white text with black outline, auto font `Noto Sans CJK SC` if either language/subtitles contains CJK else `DejaVu Sans`. Overridable via `--primary-size`, `--secondary-size`, `--bottom-margin`, `--gap`; explicit files only (no embedded track selection); MKV only.
+- Defaults: primary font 18 at bottom (`MarginV=8`), secondary font 14 above with the same bottom anchor, white text with black outline, auto font `Noto Sans CJK SC` if either language/subtitles contains CJK else `DejaVu Sans`. SRTs are converted into one combined ASS script (PlayResY=288, aspect-correct PlayResX, Primary events before Secondary); libass collision stacking places Secondary tightly above the actual rendered Primary block (tight one-line gap, automatically higher for wrapped/two-line lines). Overridable via `--primary-size`, `--secondary-size`, `--bottom-margin`; explicit files only (no embedded track selection); MKV only.
 - Supports `.srt`, `.ass`/`.ssa`, `.vtt` inputs; output has original video re-encoded and all source audio streams copied, no soft sub/data streams, chapters/metadata preserved where ffmpeg supports.
 - Calibration helper `scripts/burn-calibration.sh` renders stills with the same default style for visual review.
 
