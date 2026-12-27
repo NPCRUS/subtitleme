@@ -1,0 +1,60 @@
+namespace subtitleme
+
+test "sample selection spreads across runtime and avoids overlap" {
+    let cfg = default_config()
+    cfg.samples = 4
+    cfg.sample_seconds = 30
+    let regions: Vec<SpeechRegion> = Vec.new()
+    // Speech dense around 5 min, 20 min, 40 min, 55 min in a 60-min film.
+    for center in [300_000u64, 1_200_000u64, 2_400_000u64, 3_300_000u64] {
+        for k in 0..12 {
+            regions.push(SpeechRegion { start_ms: center + k * 2500, end_ms: center + k * 2500 + 1800 })
+        }
+    }
+    let windows = select_windows(cfg, 3_600_000, regions)
+    assert windows.len() == 4
+    for i in 0..windows.len() {
+        assert windows[i].end_ms > windows[i].start_ms + 29_000
+        assert windows[i].end_ms <= 3_600_000
+        if i > 0 {
+            assert windows[i].start_ms >= windows[i - 1].end_ms
+        }
+    }
+}
+
+test "short film gets a single clamped window" {
+    let cfg = default_config()
+    cfg.samples = 4
+    cfg.sample_seconds = 30
+    let windows = select_windows(cfg, 12_000, Vec.new())
+    assert windows.len() == 1
+    assert windows[0].start_ms == 0
+    assert windows[0].end_ms == 12_000
+}
+
+test "source preview report escapes html and shows raw vs refined" {
+    let cfg = default_config()
+    cfg.input = "film.mkv".clone()
+    cfg.to = "".clone()
+    let info: MediaInfo = MediaInfo { duration_ms: 60_000, total_streams: 2, audio: Vec.new(), subtitles: Vec.new() }
+    let wins: Vec<SampleWindow> = Vec.new()
+    wins.push(SampleWindow { id: 1, start_ms: 0, end_ms: 30_000 })
+    let raw: Vec<Cue> = Vec.new()
+    raw.push(new_cue(1, 1000, 3000, "Hello <script>alert(1)</script> & <i>quoted</i>".clone()))
+    raw.push(new_cue(2, 4000, 5000, "[door slams]".clone()))
+    raw[1].keep = false
+    raw[1].kind = "nonspeech".clone()
+    raw[1].reason = "sound tag".clone()
+    let refined: Vec<Cue> = Vec.new()
+    let c1 = new_cue(1, 1000, 3000, "Hello <script>alert(1)</script> & \"quoted\"".clone())
+    refined.push(c1)
+    let c2 = raw[1].clone()
+    refined.push(c2)
+    let report = render_source_report(cfg, info, wins, raw, refined, "{\"premise\":\"<x>\"}".clone(), "en".clone(), 0u64, false)
+    assert !report.contains("<script>alert(1)</script>")
+    assert report.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert report.contains("sample-01.mp4")
+    assert report.contains("Dropped lines")
+    assert report.contains("Raw ASR")
+    assert report.contains("Final subtitle")
+}

@@ -1,0 +1,69 @@
+namespace subtitleme
+
+/// Raw C shim calls (native/sm_audio.c). Arguments are NUL-terminated C strings; each call
+/// writes JSON to out_path and returns 0 on success.
+priv extern service NativeAudio {
+    fn sm_abi_version() -> i32 = "sm_abi_version"
+    fn sm_transcribe(wav: std.ffi.CStr, whisper_model: std.ffi.CStr, language: std.ffi.CStr,
+                     n_threads: i32, use_gpu: i32, initial_prompt: std.ffi.CStr,
+                     out_path: std.ffi.CStr) -> i32 = "sm_transcribe"
+    fn sm_analyze(wav: std.ffi.CStr, vad_model: std.ffi.CStr, seg_model: std.ffi.CStr,
+                  emb_model: std.ffi.CStr, tag_model: std.ffi.CStr, tag_labels: std.ffi.CStr,
+                  num_speakers: i32, n_threads: i32, run_tags: i32,
+                  out_path: std.ffi.CStr) -> i32 = "sm_analyze"
+}
+
+fn read_native_doc(out_path: str) -> Option<str> needs { std.sys.Fs } {
+    read_text_opt(out_path)
+}
+
+/// First AudioIntel implementation: in-process whisper.cpp (Vulkan) + sherpa-onnx (CPU).
+pub layer AudioIntel.Native: AudioIntel needs { NativeAudio, std.mem.Arena, std.sys.Fs } {
+    fn transcribe(wav: str, opts: TranscribeOptions) -> Transcript fails { AudioError } {
+        let cwav: std.ffi.CStr = try { std.ffi.CStr.from_str(wav)? } catch { _ => fail AudioError { message: "invalid WAV path" } }
+            let cmodel: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.whisper_model)? } catch { _ => fail AudioError { message: "invalid whisper model path" } }
+            let clang: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.language)? } catch { _ => fail AudioError { message: "invalid language code" } }
+            let cprompt: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.initial_prompt)? } catch { _ => fail AudioError { message: "invalid initial prompt" } }
+            let cout: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.out_path)? } catch { _ => fail AudioError { message: "invalid output path" } }
+            let gpu: i32 = if opts.use_gpu { 1i32 } else { 0i32 }
+            let rc: i32 = NativeAudio.sm_transcribe(cwav, cmodel, clang, opts.n_threads.to_i32(), gpu, cprompt, cout)
+            let doc: Option<str> = read_native_doc(opts.out_path)
+            match doc {
+                .Some(text) => {
+                    if rc != 0 {
+                        let msg: str = error_text_file(text)
+                        fail AudioError { message: msg }
+                    }
+                    return decode_transcript_file(text)?
+                },
+            .None => fail AudioError { message: "native transcription produced no output" },
+        }
+    }
+
+    fn analyze(wav: str, opts: AnalyzeOptions) -> AudioAnalysis fails { AudioError } {
+        let cwav: std.ffi.CStr = try { std.ffi.CStr.from_str(wav)? } catch { _ => fail AudioError { message: "invalid WAV path" } }
+            let cvad: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.vad_model)? } catch { _ => fail AudioError { message: "invalid VAD model path" } }
+            let cseg: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.seg_model)? } catch { _ => fail AudioError { message: "invalid segmentation model path" } }
+            let cemb: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.emb_model)? } catch { _ => fail AudioError { message: "invalid embedding model path" } }
+            let ctag: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.tag_model)? } catch { _ => fail AudioError { message: "invalid tag model path" } }
+            let clab: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.tag_labels)? } catch { _ => fail AudioError { message: "invalid tag labels path" } }
+            let cout: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.out_path)? } catch { _ => fail AudioError { message: "invalid output path" } }
+            let tags: i32 = if opts.run_tags { 1i32 } else { 0i32 }
+            let rc: i32 = NativeAudio.sm_analyze(cwav, cvad, cseg, cemb, ctag, clab, opts.num_speakers.to_i32(), opts.n_threads.to_i32(), tags, cout)
+            let doc: Option<str> = read_native_doc(opts.out_path)
+            match doc {
+                .Some(text) => {
+                    if rc != 0 {
+                        let msg: str = error_text_file(text)
+                        fail AudioError { message: msg }
+                    }
+                    return decode_analysis_file(text)?
+                },
+            .None => fail AudioError { message: "native analysis produced no output" },
+        }
+    }
+}
+
+pub fn abi_version() -> i32 needs { NativeAudio } {
+    NativeAudio.sm_abi_version()
+}

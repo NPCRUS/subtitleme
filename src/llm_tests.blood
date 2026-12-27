@@ -1,0 +1,74 @@
+namespace subtitleme
+
+test "extract JSON object from prose and fences" {
+    let raw = "Here you go:\n```json\n{\"a\": 1, \"b\": \"x } y\"}\n```\nDone."
+    let js = extract_json_block(raw)
+    assert js is .Some("{\"a\": 1, \"b\": \"x } y\"}")
+    assert extract_json_block("no json here") is .None
+}
+
+test "parse completion success and API error" {
+    let good = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}"
+    let r = parse_completion(good)?
+    assert r.content == "hello"
+    assert r.finish_reason == "stop"
+    assert r.prompt_tokens == 12
+    let bad = "{\"error\":{\"message\":\"invalid key\"}}"
+    let failed = try { parse_completion(bad)?; false } catch { _ => true }
+    assert failed
+}
+
+test "parse and validate translation replies" {
+    let chunk: Vec<Cue> = Vec.new()
+    chunk.push(new_cue(1, 0, 1000, "Hello"))
+    chunk.push(new_cue(2, 1000, 2000, "Bye"))
+    let raw = "```json\n{\"translations\":[{\"id\":1,\"text\":\"Привет\"},{\"id\":2,\"text\":\"Пока\"}]}\n```"
+    let parsed = parse_translation_reply(raw)
+    assert parsed.ok
+    assert parsed.items.len() == 2
+    assert validate_translation_items(chunk.clone(), parsed) == ""
+    let missing = parse_translation_reply("{\"translations\":[{\"id\":1,\"text\":\"Привет\"}]}")
+    assert validate_translation_items(chunk.clone(), missing).contains("expected 2")
+    let empty = parse_translation_reply("{\"translations\":[{\"id\":1,\"text\":\"  \"},{\"id\":2,\"text\":\"x\"}]}")
+    assert validate_translation_items(chunk.clone(), empty).contains("empty translation")
+    let extra = parse_translation_reply("{\"translations\":[{\"id\":1,\"text\":\"a\"},{\"id\":2,\"text\":\"b\"},{\"id\":3,\"text\":\"c\"}]}")
+    assert validate_translation_items(chunk.clone(), extra).contains("expected 2")
+}
+
+test "chunking keeps order and respects budget" {
+    let cues: Vec<Cue> = Vec.new()
+    for i in 1..=7 {
+        let c = new_cue(i, i * 1000, i * 1000 + 500, "0123456789012345678901234567890123456789")
+        cues.push(c)
+    }
+    let chunks = chunk_cues(cues, 500)
+    assert chunks.len() == 2
+    assert chunks[0].len() == 6
+    assert chunks[1].len() == 1
+    let big: Vec<Cue> = Vec.new()
+    for i in 1..=60 {
+        big.push(new_cue(i, i * 100, i * 100 + 50, "short line of dialogue"))
+    }
+    let chunks2 = chunk_cues(big, 100000)
+    assert chunks2.len() == 2
+    assert chunks2[0].len() == 50
+    assert chunks2[1].len() == 10
+}
+
+test "chat endpoint normalization" {
+    assert chat_endpoint("https://api.deepseek.com") == "https://api.deepseek.com/chat/completions"
+    assert chat_endpoint("https://api.deepseek.com/") == "https://api.deepseek.com/chat/completions"
+    assert chat_endpoint("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/v1/chat/completions"
+    assert chat_endpoint("https://example.test/v1/chat/completions") == "https://example.test/v1/chat/completions"
+}
+
+test "dash-led multi-speaker cues keep line layout" {
+    let chunk: Vec<Cue> = Vec.new()
+    chunk.push(new_cue(1, 0, 2000, "- First speaker\n- Second speaker".clone()))
+    let bad_inline = parse_translation_reply("{\"translations\":[{\"id\":1,\"text\":\"- One - Two\"}]}")
+    assert validate_translation_items(chunk.clone(), bad_inline).contains("dash-led")
+    let lone_dash = parse_translation_reply("{\"translations\":[{\"id\":1,\"text\":\"-\\nOne - Two\"}]}")
+    assert validate_translation_items(chunk.clone(), lone_dash).contains("dash-led")
+    let good = parse_translation_reply("{\"translations\":[{\"id\":1,\"text\":\"- One\\n- Two\"}]}")
+    assert validate_translation_items(chunk, good) == ""
+}

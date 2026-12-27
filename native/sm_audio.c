@@ -1,0 +1,549 @@
+#include "sm_audio.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "whisper.h"
+#include "sherpa-onnx/c-api/c-api.h"
+
+#define SM_VERSION 1
+#define SM_SAMPLE_RATE 16000
+#ifndef SM_DIAR_THRESHOLD
+#define SM_DIAR_THRESHOLD 0.5f
+#endif
+
+typedef struct {
+    char *p;
+    size_t len;
+    size_t cap;
+    int oom;
+} Sb;
+
+static void sb_init(Sb *b) {
+    b->p = NULL;
+    b->len = 0;
+    b->cap = 0;
+    b->oom = 0;
+}
+
+static void sb_reserve(Sb *b, size_t extra) {
+    if (b->oom) return;
+    if (b->len + extra + 1 <= b->cap) return;
+    size_t cap = b->cap ? b->cap : 4096;
+    while (cap < b->len + extra + 1) cap *= 2;
+    char *p = (char *)realloc(b->p, cap);
+    if (!p) {
+        b->oom = 1;
+        return;
+    }
+    b->p = p;
+    b->cap = cap;
+}
+
+static void sb_putn(Sb *b, const char *s, size_t n) {
+    sb_reserve(b, n);
+    if (b->oom) return;
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = '\0';
+}
+
+static void sb_puts(Sb *b, const char *s) { sb_putn(b, s, strlen(s)); }
+
+static void sb_fmt(Sb *b, const char *fmt, ...) {
+    char tmp[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n < sizeof(tmp)) {
+        sb_putn(b, tmp, (size_t)n);
+        return;
+    }
+    char *big = (char *)malloc((size_t)n + 1);
+    if (!big) {
+        b->oom = 1;
+        return;
+    }
+    va_start(ap, fmt);
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    sb_putn(b, big, (size_t)n);
+    free(big);
+}
+
+static void sb_json_str(Sb *b, const char *s) {
+    if (!s) s = "";
+    sb_putn(b, "\"", 1);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        if (c == '"') sb_putn(b, "\\\"", 2);
+        else if (c == '\\') sb_putn(b, "\\\\", 2);
+        else if (c == '\n') sb_putn(b, "\\n", 2);
+        else if (c == '\r') sb_putn(b, "\\r", 2);
+        else if (c == '\t') sb_putn(b, "\\t", 2);
+        else if (c < 0x20) sb_fmt(b, "\\u%04x", (unsigned)c);
+        else sb_putn(b, (const char *)p, 1);
+    }
+    sb_putn(b, "\"", 1);
+}
+
+static void sb_free(Sb *b) {
+    free(b->p);
+    b->p = NULL;
+    b->len = b->cap = 0;
+}
+
+static int write_doc(const char *out_path, Sb *b) {
+    FILE *f = fopen(out_path, "wb");
+    if (!f) return 2;
+    size_t n = b->len;
+    int ok = (n == 0 || fwrite(b->p, 1, n, f) == n);
+    if (fclose(f) != 0) ok = 0;
+    return ok ? 0 : 3;
+}
+
+static int write_fail(const char *out_path, const char *msg) {
+    Sb b;
+    sb_init(&b);
+    sb_puts(&b, "{\"ok\":false,\"error\":");
+    sb_json_str(&b, msg ? msg : "unknown native audio error");
+    sb_puts(&b, "}");
+    int rc = write_doc(out_path, &b);
+    sb_free(&b);
+    return rc ? rc : 1;
+}
+
+int32_t sm_abi_version(void) { return SM_VERSION; }
+
+static const SherpaOnnxWave *load_wave(const char *wav_path, Sb *err) {
+    const SherpaOnnxWave *wave = SherpaOnnxReadWave(wav_path);
+    if (!wave) {
+        sb_puts(err, "cannot read 16 kHz mono PCM16 WAV file");
+        return NULL;
+    }
+    if (wave->sample_rate != SM_SAMPLE_RATE) {
+        sb_puts(err, "WAV must be 16 kHz mono PCM16");
+        SherpaOnnxFreeWave(wave);
+        return NULL;
+    }
+    if (wave->num_samples <= 0 || !wave->samples) {
+        sb_puts(err, "WAV contains no audio samples");
+        SherpaOnnxFreeWave(wave);
+        return NULL;
+    }
+    return wave;
+}
+
+typedef struct {
+    int32_t start_ms;
+    int32_t end_ms;
+} SmSpan;
+
+typedef struct {
+    SmSpan *v;
+    size_t len;
+    size_t cap;
+} SpanVec;
+
+static void span_push(SpanVec *a, int32_t s, int32_t e) {
+    if (a->len == a->cap) {
+        size_t cap = a->cap ? a->cap * 2 : 64;
+        SmSpan *v = (SmSpan *)realloc(a->v, cap * sizeof(SmSpan));
+        if (!v) return;
+        a->v = v;
+        a->cap = cap;
+    }
+    a->v[a->len].start_ms = s;
+    a->v[a->len].end_ms = e;
+    a->len++;
+}
+
+/* ---------- VAD ---------- */
+
+static int run_vad(const char *vad_model, const float *samples, int32_t n,
+                   SpanVec *out, Sb *warn) {
+    if (!vad_model || !*vad_model) {
+        sb_puts(warn, "VAD model not configured; using whole audio as speech");
+        span_push(out, 0, (int32_t)((int64_t)n * 1000 / SM_SAMPLE_RATE));
+        return 0;
+    }
+    SherpaOnnxVadModelConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.silero_vad.model = vad_model;
+    cfg.silero_vad.threshold = 0.5f;
+    cfg.silero_vad.min_silence_duration = 0.35f;
+    cfg.silero_vad.min_speech_duration = 0.25f;
+    cfg.silero_vad.window_size = 512;
+    cfg.silero_vad.max_speech_duration = 30.0f;
+    cfg.sample_rate = SM_SAMPLE_RATE;
+    cfg.num_threads = 1;
+    cfg.provider = "cpu";
+    cfg.debug = 0;
+    const SherpaOnnxVoiceActivityDetector *vad =
+        SherpaOnnxCreateVoiceActivityDetector(&cfg, 60.0f);
+    if (!vad) {
+        sb_puts(warn, "VAD model failed to load; using whole audio as speech");
+        span_push(out, 0, (int32_t)((int64_t)n * 1000 / SM_SAMPLE_RATE));
+        return 0;
+    }
+    int32_t pos = 0;
+    while (pos < n) {
+        int32_t chunk = n - pos < 512 ? n - pos : 512;
+        SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad, samples + pos, chunk);
+        pos += chunk;
+    }
+    SherpaOnnxVoiceActivityDetectorFlush(vad);
+    while (!SherpaOnnxVoiceActivityDetectorEmpty(vad)) {
+        const SherpaOnnxSpeechSegment *seg = SherpaOnnxVoiceActivityDetectorFront(vad);
+        if (seg) {
+            int64_t start = seg->start;
+            int64_t end = seg->start + seg->n;
+            span_push(out, (int32_t)(start * 1000 / SM_SAMPLE_RATE),
+                      (int32_t)(end * 1000 / SM_SAMPLE_RATE));
+            SherpaOnnxDestroySpeechSegment(seg);
+        }
+        SherpaOnnxVoiceActivityDetectorPop(vad);
+    }
+    SherpaOnnxDestroyVoiceActivityDetector(vad);
+    return 0;
+}
+
+/* ---------- Diarization ---------- */
+
+static int run_diarization(const char *seg_model, const char *emb_model,
+                           const float *samples, int32_t n, int32_t num_speakers,
+                           int32_t n_threads, Sb *out, Sb *warn) {
+    if (!seg_model || !*seg_model || !emb_model || !*emb_model) {
+        sb_puts(warn, "diarization models not configured; no speaker turns");
+        return 0;
+    }
+    SherpaOnnxOfflineSpeakerDiarizationConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.segmentation.pyannote.model = seg_model;
+    cfg.segmentation.pyannote.window_shift_ratio = 0.1f;
+    cfg.segmentation.num_threads = n_threads;
+    cfg.segmentation.provider = "cpu";
+    cfg.segmentation.debug = 0;
+    cfg.embedding.model = emb_model;
+    cfg.embedding.num_threads = n_threads;
+    cfg.embedding.provider = "cpu";
+    cfg.embedding.debug = 0;
+    cfg.clustering.num_clusters = num_speakers;
+    cfg.clustering.threshold = SM_DIAR_THRESHOLD;
+    cfg.clustering.compute_confidence = 1;
+    cfg.min_duration_on = 0.3f;
+    cfg.min_duration_off = 0.3f;
+
+    const SherpaOnnxOfflineSpeakerDiarization *sd =
+        SherpaOnnxCreateOfflineSpeakerDiarization(&cfg);
+    if (!sd) {
+        sb_puts(warn, "diarization models failed to load; no speaker turns");
+        return 0;
+    }
+    const SherpaOnnxOfflineSpeakerDiarizationResult *res =
+        SherpaOnnxOfflineSpeakerDiarizationProcess(sd, samples, n);
+    if (!res) {
+        SherpaOnnxDestroyOfflineSpeakerDiarization(sd);
+        sb_puts(warn, "diarization failed; no speaker turns");
+        return 0;
+    }
+    int32_t ns = SherpaOnnxOfflineSpeakerDiarizationResultGetNumSpeakers(res);
+    int32_t nseg = SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments(res);
+    const SherpaOnnxOfflineSpeakerDiarizationSegment *segs =
+        SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime(res);
+    sb_fmt(out, "{\"num_speakers\":%d,\"turns\":[", ns);
+    if (segs) {
+        for (int32_t i = 0; i < nseg; i++) {
+            if (i) sb_putn(out, ",", 1);
+            int32_t s = (int32_t)(segs[i].start * 1000.0f + 0.5f);
+            int32_t e = (int32_t)(segs[i].end * 1000.0f + 0.5f);
+            if (e < s) e = s;
+            sb_fmt(out, "{\"start_ms\":%d,\"end_ms\":%d,\"speaker\":\"SPEAKER_%02d\",\"confidence\":%.3f}",
+                   s, e, segs[i].speaker, (double)segs[i].confidence);
+        }
+        SherpaOnnxOfflineSpeakerDiarizationDestroySegment(segs);
+    }
+    sb_puts(out, "]}");
+    SherpaOnnxOfflineSpeakerDiarizationDestroyResult(res);
+    SherpaOnnxDestroyOfflineSpeakerDiarization(sd);
+    return 0;
+}
+
+/* ---------- Audio tagging ---------- */
+
+static int span_overlaps(const SpanVec *v, int32_t s, int32_t e) {
+    for (size_t i = 0; i < v->len; i++) {
+        if (v->v[i].end_ms > s && v->v[i].start_ms < e) return 1;
+    }
+    return 0;
+}
+
+static int run_tags(const char *tag_model, const char *tag_labels,
+                    const float *samples, int32_t n, const SpanVec *speech,
+                    int32_t n_threads, Sb *out, Sb *warn) {
+    if (!tag_model || !*tag_model || !tag_labels || !*tag_labels) {
+        sb_puts(warn, "audio tagging model not configured; no tags");
+        return 0;
+    }
+    SherpaOnnxAudioTaggingConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.model.ced = tag_model;
+    cfg.model.num_threads = n_threads > 0 ? n_threads : 2;
+    cfg.model.provider = "cpu";
+    cfg.model.debug = 0;
+    cfg.labels = tag_labels;
+    cfg.top_k = 5;
+    const SherpaOnnxAudioTagging *tagger = SherpaOnnxCreateAudioTagging(&cfg);
+    if (!tagger) {
+        sb_puts(warn, "audio tagging model failed to load; no tags");
+        return 0;
+    }
+    sb_puts(out, "[");
+    int first = 1;
+    const int64_t win = 10 * SM_SAMPLE_RATE;
+    int64_t total_samples = n;
+    /* Only tag 10-second windows that overlap speech; pure music/silence windows are not needed. */
+    for (int64_t start = 0; start < total_samples; start += win) {
+        int32_t s_ms = (int32_t)(start * 1000 / SM_SAMPLE_RATE);
+        int64_t end_sample = start + win < total_samples ? start + win : total_samples;
+        int32_t e_ms = (int32_t)(end_sample * 1000 / SM_SAMPLE_RATE);
+        if (speech->len > 0 && !span_overlaps(speech, s_ms, e_ms)) continue;
+        int32_t count = (int32_t)(end_sample - start);
+        const SherpaOnnxOfflineStream *stream =
+            SherpaOnnxAudioTaggingCreateOfflineStream(tagger);
+        if (!stream) continue;
+        SherpaOnnxAcceptWaveformOffline(stream, SM_SAMPLE_RATE, samples + start, count);
+        const SherpaOnnxAudioEvent *const *events =
+            SherpaOnnxAudioTaggingCompute(tagger, stream, 5);
+        if (events) {
+            if (!first) sb_putn(out, ",", 1);
+            first = 0;
+            sb_fmt(out, "{\"start_ms\":%d,\"end_ms\":%d,\"events\":[", s_ms, e_ms);
+            for (int i = 0; i < 5 && events[i]; i++) {
+                if (i) sb_putn(out, ",", 1);
+                sb_puts(out, "{\"name\":");
+                sb_json_str(out, events[i]->name);
+                sb_fmt(out, ",\"prob\":%.4f}", (double)events[i]->prob);
+            }
+            sb_puts(out, "]}");
+            SherpaOnnxAudioTaggingFreeResults(events);
+        }
+        SherpaOnnxDestroyOfflineStream(stream);
+    }
+    sb_puts(out, "]");
+    SherpaOnnxDestroyAudioTagging(tagger);
+    return 0;
+}
+
+/* Write the analysis object (without outer ok/error). */
+static void build_analysis(Sb *out, const SherpaOnnxWave *wave,
+                           const char *vad_model, const char *seg_model,
+                           const char *emb_model, const char *tag_model,
+                           const char *tag_labels, int32_t num_speakers,
+                           int32_t n_threads, int32_t run_tagging) {
+    SpanVec speech = {0};
+    Sb warn;
+    sb_init(&warn);
+    run_vad(vad_model, wave->samples, wave->num_samples, &speech, &warn);
+
+    Sb dia;
+    sb_init(&dia);
+    run_diarization(seg_model, emb_model, wave->samples, wave->num_samples,
+                    num_speakers, n_threads, &dia, &warn);
+    if (!dia.len) sb_puts(&dia, "{\"num_speakers\":0,\"turns\":[]}");
+
+    Sb tags;
+    sb_init(&tags);
+    if (run_tagging) {
+        run_tags(tag_model, tag_labels, wave->samples, wave->num_samples, &speech,
+                 n_threads, &tags, &warn);
+    }
+    if (!tags.len) sb_puts(&tags, "[]");
+
+    sb_puts(out, "{\"duration_ms\":");
+    sb_fmt(out, "%d", (int32_t)((int64_t)wave->num_samples * 1000 / SM_SAMPLE_RATE));
+    sb_puts(out, ",\"speech\":[");
+    for (size_t i = 0; i < speech.len; i++) {
+        if (i) sb_putn(out, ",", 1);
+        sb_fmt(out, "{\"start_ms\":%d,\"end_ms\":%d}",
+               speech.v[i].start_ms, speech.v[i].end_ms);
+    }
+    sb_puts(out, "],\"diarization\":");
+    sb_putn(out, dia.p ? dia.p : "{\"num_speakers\":0,\"turns\":[]}", dia.len);
+    sb_puts(out, ",\"tags\":");
+    sb_putn(out, tags.p ? tags.p : "[]", tags.len);
+    sb_puts(out, ",\"warnings\":[");
+    sb_json_str(out, warn.p ? warn.p : "");
+    sb_puts(out, "]}");
+
+    sb_free(&dia);
+    sb_free(&tags);
+    sb_free(&warn);
+    free(speech.v);
+}
+
+int32_t sm_analyze(const char *wav_path, const char *vad_model,
+                   const char *seg_model, const char *emb_model,
+                   const char *tag_model, const char *tag_labels,
+                   int32_t num_speakers, int32_t n_threads, int32_t run_tags,
+                   const char *out_path) {
+    Sb err;
+    sb_init(&err);
+    const SherpaOnnxWave *wave = load_wave(wav_path, &err);
+    if (!wave) {
+        int rc = write_fail(out_path, err.p);
+        sb_free(&err);
+        return rc;
+    }
+    Sb out;
+    sb_init(&out);
+    sb_puts(&out, "{\"ok\":true,\"analysis\":");
+    build_analysis(&out, wave, vad_model, seg_model, emb_model, tag_model,
+                   tag_labels, num_speakers, n_threads, run_tags);
+    sb_puts(&out, "}");
+    SherpaOnnxFreeWave(wave);
+    int rc = out.oom ? 4 : write_doc(out_path, &out);
+    if (rc && rc != 4) rc = 3;
+    if (rc) write_fail(out_path, "native analysis ran out of memory");
+    sb_free(&out);
+    sb_free(&err);
+    return rc;
+}
+
+/* ---------- Whisper ---------- */
+
+static void quiet_log(enum ggml_log_level level, const char *text, void *user_data) {
+    (void)level;
+    (void)text;
+    (void)user_data;
+}
+
+int32_t sm_transcribe(const char *wav_path, const char *whisper_model,
+                      const char *language, int32_t n_threads, int32_t use_gpu,
+                      const char *initial_prompt, const char *out_path) {
+    Sb err;
+    sb_init(&err);
+    const SherpaOnnxWave *wave = load_wave(wav_path, &err);
+    if (!wave) {
+        int rc = write_fail(out_path, err.p);
+        sb_free(&err);
+        return rc;
+    }
+    whisper_log_set(quiet_log, NULL);
+    struct whisper_context_params cparams = whisper_context_default_params();
+    cparams.use_gpu = use_gpu != 0;
+    cparams.flash_attn = false;
+    struct whisper_context *ctx =
+        whisper_init_from_file_with_params(whisper_model, cparams);
+    if (!ctx) {
+        SherpaOnnxFreeWave(wave);
+        int rc = write_fail(out_path, "cannot load whisper model");
+        sb_free(&err);
+        return rc;
+    }
+    struct whisper_full_params wparams =
+        whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    wparams.n_threads = n_threads > 0 ? n_threads : 8;
+    wparams.translate = false;
+    wparams.no_context = false;
+    wparams.no_timestamps = false;
+    wparams.token_timestamps = true;
+    wparams.single_segment = false;
+    wparams.print_special = false;
+    wparams.print_progress = false;
+    wparams.print_realtime = false;
+    wparams.print_timestamps = false;
+    wparams.suppress_blank = true;
+    wparams.suppress_nst = true;
+    wparams.temperature = 0.0f;
+    wparams.temperature_inc = 0.2f;
+    wparams.max_len = 0;
+    wparams.split_on_word = false;
+    wparams.greedy.best_of = 5;
+    const char *lang = (language && *language) ? language : "auto";
+    if (strcmp(lang, "auto") == 0) {
+        wparams.language = "auto";
+        wparams.detect_language = true;
+    } else {
+        wparams.language = lang;
+        wparams.detect_language = false;
+    }
+    if (initial_prompt && *initial_prompt) wparams.initial_prompt = initial_prompt;
+
+    int wrc = whisper_full(ctx, wparams, wave->samples, wave->num_samples);
+    if (wrc != 0) {
+        whisper_free(ctx);
+        SherpaOnnxFreeWave(wave);
+        int rc = write_fail(out_path, "whisper transcription failed");
+        sb_free(&err);
+        return rc;
+    }
+
+    Sb out;
+    sb_init(&out);
+    int lang_id = whisper_full_lang_id(ctx);
+    const char *detected = lang_id >= 0 ? whisper_lang_str(lang_id) : NULL;
+    if (!detected) detected = (strcmp(lang, "auto") == 0) ? "und" : lang;
+
+    sb_puts(&out, "{\"ok\":true,\"language\":");
+    sb_json_str(&out, detected);
+    sb_fmt(&out, ",\"duration_ms\":%d", (int32_t)((int64_t)wave->num_samples * 1000 / SM_SAMPLE_RATE));
+    sb_puts(&out, ",\"segments\":[");
+    int nseg = whisper_full_n_segments(ctx);
+    for (int i = 0; i < nseg; i++) {
+        if (i) sb_putn(&out, ",", 1);
+        int64_t t0 = whisper_full_get_segment_t0(ctx, i) * 10;
+        int64_t t1 = whisper_full_get_segment_t1(ctx, i) * 10;
+        if (t1 < t0) t1 = t0;
+        const char *text = whisper_full_get_segment_text(ctx, i);
+        sb_fmt(&out, "{\"start_ms\":%lld,\"end_ms\":%lld,\"text\":",
+               (long long)t0, (long long)t1);
+        sb_json_str(&out, text ? text : "");
+        sb_fmt(&out, ",\"no_speech_prob\":%.4f}",
+               (double)whisper_full_get_segment_no_speech_prob(ctx, i));
+    }
+    sb_puts(&out, "],\"tokens\":[");
+    int first_tok = 1;
+    for (int i = 0; i < nseg; i++) {
+        int ntok = whisper_full_n_tokens(ctx, i);
+        int64_t seg_t0 = whisper_full_get_segment_t0(ctx, i) * 10;
+        int64_t seg_t1 = whisper_full_get_segment_t1(ctx, i) * 10;
+        for (int j = 0; j < ntok; j++) {
+            const char *text = whisper_full_get_token_text(ctx, i, j);
+            if (!text || !*text) continue;
+            if (text[0] == '[' && text[1] == '_') continue;
+            if (text[0] == '<' && text[1] == '|') continue;
+            whisper_token_data td = whisper_full_get_token_data(ctx, i, j);
+            int64_t t0 = td.t0 * 10;
+            int64_t t1 = td.t1 * 10;
+            if (t1 <= 0 || t1 < t0) {
+                t0 = seg_t0;
+                t1 = seg_t1;
+            }
+            if (t0 < 0) t0 = 0;
+            if (t1 < t0) t1 = t0;
+            if (!first_tok) sb_putn(&out, ",", 1);
+            first_tok = 0;
+            sb_fmt(&out, "{\"start_ms\":%lld,\"end_ms\":%lld,\"p\":%.4f,\"text\":",
+                   (long long)t0, (long long)t1, (double)td.p);
+            sb_json_str(&out, text);
+            sb_putn(&out, "}", 1);
+        }
+    }
+    sb_puts(&out, "]}");
+
+    whisper_free(ctx);
+    SherpaOnnxFreeWave(wave);
+    int rc = out.oom ? 4 : write_doc(out_path, &out);
+    if (rc && rc != 4) rc = 3;
+    if (rc) write_fail(out_path, "native transcription ran out of memory");
+    sb_free(&out);
+    sb_free(&err);
+    return rc;
+}

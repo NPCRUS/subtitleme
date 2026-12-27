@@ -1,0 +1,298 @@
+namespace subtitleme
+
+/// A simple user-facing error. Details are reported to stderr by main.
+@derive(Show)
+pub struct AppError { pub message: str }
+
+@derive(Show)
+pub struct ToolResult {
+    pub ok: bool,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn error(message: str) -> AppError {
+    AppError { message: message.clone() }
+}
+
+/// Runs an external tool (ffmpeg, ffprobe, mkvmerge) and captures its output.
+pub fn run_tool(program: str, args: Vec<str>) -> ToolResult needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => return ToolResult { ok: false, stdout: "", stderr: "$e" },
+    }
+    let ok: bool = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    ToolResult { ok, stdout: out.stdout, stderr: out.stderr }
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return .None }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        _ => .None,
+    }
+}
+
+pub fn read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    read_text_opt(path) ?? fallback.clone()
+}
+
+pub fn read_text_req(path: str) -> str needs { std.sys.Fs } fails { AppError } {
+    match read_text_opt(path) {
+        .Some(t) => t,
+        .None => fail AppError { message: "cannot read $path" },
+    }
+}
+
+pub fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { AppError } {
+    if path.len() == 0 || path == "." { return }
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists { return }
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        _ => fail AppError { message: "cannot create directory $path" },
+    }
+}
+
+pub fn write_text_atomic(path: str, text: str) -> () needs { std.sys.Fs } fails { AppError } {
+    try { std.sys.Fs.write_atomic(path, text)? } catch {
+        _ => fail AppError { message: "cannot write $path" },
+    }
+}
+
+pub fn replace_all(haystack: str, needle: str, replacement: str) -> str {
+    if needle.len() == 0 { return haystack.clone() }
+    std.text.replace(haystack, needle, replacement)
+}
+
+pub fn is_ws(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+pub fn collapse_spaces(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let pending: bool = false
+    for c in s.chars() {
+        if is_ws(c) {
+            if out.len() > 0 { pending = true }
+        } else {
+            if pending {
+                std.text.push_scalar(mut out, 32)
+                pending = false
+            }
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(s, needle)?) } catch {
+        _ => .None,
+    }
+}
+
+pub fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.rfind(s, needle)?) } catch {
+        _ => .None,
+    }
+}
+
+pub fn trim_str(s: str) -> str {
+    std.text.trim(s)
+}
+
+pub fn starts_with(s: str, prefix: str) -> bool {
+    std.text.starts_with(s, prefix)
+}
+
+pub fn ends_with(s: str, suffix: str) -> bool {
+    std.text.ends_with(s, suffix)
+}
+
+pub fn contains(s: str, needle: str) -> bool {
+    std.text.contains(s, needle)
+}
+
+/// Returns text between `open` and `close` if found (first occurrence), otherwise "".
+pub fn between(s: str, open: str, close: str) -> str {
+    let a: u64 = match find_opt(s, open) { .Some(i) => i, .None => return "" }
+    let from: u64 = a + open.len()
+    let rest: str = s[from..s.len()]
+    let b: u64 = match find_opt(rest, close) { .Some(i) => i, .None => return "" }
+    rest[..b].clone()
+}
+
+pub fn parse_iso_lang(raw: str) -> str {
+    let l: str = std.text.trim(raw)
+    let lower: str = ascii_lower(l)
+    if lower == "cn" || lower == "zh" || lower == "zh-cn" || lower == "zh-sg" || lower == "zh-hans" { return "zh-Hans" }
+    if lower == "zh-tw" || lower == "zh-hk" || lower == "zh-mo" || lower == "zh-hant" { return "zh-Hant" }
+    if lower == "rus" || lower == "russian" || lower == "ru" { return "ru" }
+    if lower == "eng" || lower == "english" || lower == "en" { return "en" }
+    if lower == "zho" || lower == "chi" || lower == "chinese" { return "zh-Hans" }
+    if lower == "ukr" || lower == "ukrainian" || lower == "uk" { return "uk" }
+    if lower == "deu" || lower == "ger" || lower == "german" || lower == "de" { return "de" }
+    if lower == "fra" || lower == "fre" || lower == "french" || lower == "fr" { return "fr" }
+    if lower == "spa" || lower == "spanish" || lower == "es" { return "es" }
+    if lower == "ita" || lower == "italian" || lower == "it" { return "it" }
+    if lower == "jpn" || lower == "japanese" || lower == "ja" { return "ja" }
+    if lower == "kor" || lower == "korean" || lower == "ko" { return "ko" }
+    if lower == "und" { return "und" }
+    l
+}
+
+pub fn lang_display(code: str) -> str {
+    match code {
+        "ru" => "Russian",
+        "en" => "English",
+        "zh-Hans" => "Chinese (Simplified)",
+        "zh-Hant" => "Chinese (Traditional)",
+        "zh" => "Chinese",
+        _ => code.clone(),
+    }
+}
+
+/// ISO 639-2 code for Matroska track metadata.
+pub fn lang_iso639_2(code: str) -> str {
+    match code {
+        "ru" => "rus",
+        "en" => "eng",
+        "zh-Hans" => "zho",
+        "zh-Hant" => "zho",
+        "zh" => "zho",
+        "uk" => "ukr",
+        "de" => "ger",
+        "fr" => "fre",
+        "es" => "spa",
+        "it" => "ita",
+        "ja" => "jpn",
+        "ko" => "kor",
+        _ => "und",
+    }
+}
+
+pub fn lang_base(code: str) -> str {
+    if code.starts_with("zh") { "zh" } else { code.clone() }
+}
+
+/// Normalizes a path's parent directory (empty -> ".").
+pub fn parent_dir(path: str) -> str {
+    match rfind_opt(path, "/") {
+        .Some(i) => if i == 0 { "/".clone() } else { path[..i].clone() },
+        .None => ".".clone(),
+    }
+}
+
+pub fn file_name(path: str) -> str {
+    match rfind_opt(path, "/") {
+        .Some(i) => path[i + 1..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+pub fn stem_name(path: str) -> str {
+    let name: str = file_name(path)
+    match rfind_opt(name, ".") {
+        .Some(i) => if i == 0 { name.clone() } else { name[..i].clone() },
+        .None => name,
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        if c >= 65 && c <= 90 {
+            std.text.push_scalar(mut out, c + 32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// FNV-1a 64-bit hex digest, used for cache keys (not security).
+@overflow(wrap)
+pub fn hash_text(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b: u64 = bytes[i].to_u64()
+        h = h ^ b
+        h = h * 1099511628211u64
+    }
+    let out: str = std.text.with_capacity(16)
+    let shifts: [u64; 16] = [60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0]
+    for shift in shifts {
+        let nib: u32 = ((h >> shift) & 15u64).to_u32()
+        let code: u32 = if nib < 10 { 48 + nib } else { 87 + nib }
+        std.text.push_scalar(mut out, code)
+    }
+    out
+}
+
+pub fn join_path(a: str, b: str) -> str {
+    if a == "." || a.len() == 0 { b.clone() } else if a.ends_with("/") { "$a$b".clone() } else { "$a/$b".clone() }
+}
+
+pub fn run_tool_in(dir: str, program: str, args: Vec<str>) -> ToolResult needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    std.sys.in_dir(mut cmd, dir)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => return ToolResult { ok: false, stdout: "", stderr: "$e" },
+    }
+    let ok: bool = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    ToolResult { ok, stdout: out.stdout, stderr: out.stderr }
+}
+
+pub fn html_escape(raw: str) -> str {
+    let a: str = std.text.replace(raw, "&", "&amp;")
+    let b: str = std.text.replace(a, "<", "&lt;")
+    let c: str = std.text.replace(b, ">", "&gt;")
+    std.text.replace(c, "\"", "&quot;")
+}
+
+pub fn format_mmss(ms: u64) -> str {
+    let total_s: u64 = ms / 1000u64
+    let h: u64 = total_s / 3600u64
+    let m: u64 = (total_s % 3600u64) / 60u64
+    let s: u64 = total_s % 60u64
+    let out: str = std.text.with_capacity(12)
+    if h > 0 {
+        std.text.push_u64(mut out, h)
+        out.push(":")
+        if m < 10 { out.push("0") }
+    }
+    std.text.push_u64(mut out, m)
+    out.push(":")
+    if s < 10 { out.push("0") }
+    std.text.push_u64(mut out, s)
+    out
+}
+
+pub fn format_seconds_precise(ms: u64) -> str {
+    let total_s: u64 = ms / 1000u64
+    let frac: u64 = ms % 1000u64
+    let out: str = std.text.with_capacity(16)
+    std.text.push_u64(mut out, total_s)
+    out.push(".")
+    if frac < 100 { out.push("0") }
+    if frac < 10 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+    out
+}

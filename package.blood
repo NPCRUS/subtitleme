@@ -1,0 +1,23 @@
+Package {
+    name: "subtitleme"
+    version: "0.2.0"
+    src: "."
+    entry: "subtitleme.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["sm_*"]
+        linux: Link {
+            include_dirs: ["native", "vendor/audio/include"]
+            lib_dirs: ["vendor/audio/lib", "vendor/audio/shared/lib"]
+            libs: ["smwhisper", "sherpa-onnx-c-api", "stdc++", "vulkan", "gomp", "m", "dl", "pthread", "rt"]
+        }
+    }
+}

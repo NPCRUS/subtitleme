@@ -1,0 +1,288 @@
+namespace subtitleme
+
+pub const CONTEXT_PROMPT_VERSION: str = "context-v2"
+pub const BRIEF_PROMPT_VERSION: str = "brief-v2"
+
+pub fn dialogue_for_context(cues: Vec<Cue>) -> str {
+    let out: str = std.text.with_capacity(cues.len() * 96 + 64)
+    for c in cues {
+        if !c.keep { continue }
+        let who: str = if c.character.len() > 0 { c.character.clone() } else if c.speaker.len() > 0 { c.speaker.clone() } else { "UNKNOWN".clone() }
+        let ts: str = format_srt_time(c.start_ms)
+        std.text.push_u64(mut out, c.id)
+        out.push(" [")
+        out.push(ts)
+        out.push("] ")
+        out.push(who)
+        out.push(": ")
+        out.push(c.source)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn context_system_prompt() -> str {
+    "You are a supervising subtitle editor and translator. You will receive the spoken dialogue of a film or preview sample with cue IDs, timestamps, and speaker clusters from automatic diarization. Speaker clusters are noisy and may be all UNKNOWN; identify characters from names and dialogue content as well.\n\nYour job is to build a source-side translation context. Return ONE JSON object and nothing else, using exactly this shape:\n{\n  \"title_guess\": \"likely title or empty\",\n  \"premise\": \"2-4 sentence plot/context summary based only on the dialogue\",\n  \"setting\": \"genre, place, period, tone\",\n  \"characters\": [\n    {\n      \"name\": \"canonical source-language name, or a stable descriptive label like 'Young man' if unnamed\",\n      \"aliases\": [\"other names/nicknames used in dialogue\"],\n      \"importance\": \"major | supporting | minor\",\n      \"gender\": \"male | female | other | unknown (only if inferable; helps target-language pronouns)\",\n      \"role\": \"who they are in the story\",\n      \"personality\": \"traits relevant to how they speak\",\n      \"voice\": \"register and speech style: formal/informal, rough/gentle, educated/slangy, terse/talkative, humor, catchphrases\",\n      \"relationships\": \"relationships and power dynamics with other characters\",\n      \"address_forms\": \"how this character addresses others and how others address them (formal/informal, titles, nicknames)\"\n    }\n  ],\n  \"speaker_map\": { \"SPEAKER_00\": \"character name from characters[].name\" },\n  \"line_overrides\": [ { \"id\": 12, \"character\": \"character name\" } ],\n  \"glossary\": [ { \"source\": \"proper name or recurring term\", \"note\": \"meaning, pronunciation, or translation guidance\" } ],\n  \"translation_notes\": [ \"important consistency notes for translators into any language\" ]\n}\n\nRules:\n- Cover every speaker cluster that appears in the dialogue in speaker_map. Voiced labels such as 'SPEAKER_00' are automatic guesses: merge clusters that are clearly the same person, and use line_overrides only where a cluster is clearly wrong for specific cues.\n- Names must come from the dialogue when possible. Never invent plot facts that are not supported by the dialogue; mark uncertain inferences as uncertain.\n- Major characters get detailed voice/register notes. Keep the response concise: at most 25 characters, most fields under ~30 words, at most 20 glossary entries and 12 notes. Include enough detail so a translator into Russian, English, Chinese, or another language can keep tone, formality, humor, and relationships consistent.\n- Output valid JSON only. No markdown, no commentary.\n"
+}
+
+pub fn build_context_messages(cues: Vec<Cue>, source_lang: str) -> Vec<ChatMessage> {
+    let user: str = std.text.with_capacity(65536)
+    user.push("Source language: ")
+    user.push(lang_display(source_lang))
+    user.push(" ($source_lang)\nDialogue:\n")
+    user.push(dialogue_for_context(cues))
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(system_msg(context_system_prompt()))
+    msgs.push(user_msg(user))
+    msgs
+}
+
+pub fn parse_json_object(raw: str, stage: str) -> StringOrError {
+    match extract_json_block(raw) {
+        .Some(js) => {
+            let t: str = std.text.trim(js)
+            if t.starts_with("{") && t.ends_with("}") {
+                StringOrError.Ok { value: t }
+            } else {
+                StringOrError.Err { message: "$stage did not return a JSON object" }
+            }
+        },
+        .None => StringOrError.Err { message: "$stage reply contained no JSON: ${preview(raw, 200)}" },
+    }
+}
+
+priv fn preview(s: str, max: u64) -> str {
+    if s.len <= max { s.clone() } else { s[..std.text.floor_char_boundary(s, max)].clone() }
+}
+
+pub enum StringOrError {
+    Ok { value: str }
+    Err { message: str }
+}
+
+/// Splits kept cues into character-budgeted sections for map-reduce context generation.
+pub fn chunk_cues_for_context(cues: Vec<Cue>, max_chars: u64) -> Vec<Vec<Cue>> {
+    let out: Vec<Vec<Cue>> = Vec.new()
+    let cur: Vec<Cue> = Vec.new()
+    let cur_chars: u64 = 0
+    let limit: u64 = if max_chars < 2000 { 2000 } else { max_chars }
+    for c in cues {
+        if !c.keep { continue }
+        let clen: u64 = c.source.len() + 32u64
+        if cur.len() > 0 && (cur_chars + clen > limit || cur.len() >= 300) {
+            out.push(cur.clone())
+            cur.clear()
+            cur_chars = 0
+        }
+        cur.push(c.clone())
+        cur_chars += clen
+    }
+    if cur.len() > 0 { out.push(cur) }
+    out
+}
+
+pub fn section_system_prompt() -> str {
+    "You are a supervising subtitle editor analyzing ONE SECTION of a film's spoken dialogue (not the whole film). Speaker clusters come from automatic diarization and may be noisy (often all lines are labelled UNKNOWN). Return ONE compact JSON object and nothing else:\n{\n  \"section_summary\": \"2-3 sentences on what happens in this section\",\n  \"characters\": [ { \"name\": \"canonical source-language name or stable descriptive label\", \"aliases\": [], \"importance\": \"major | supporting | minor\", \"gender\": \"male | female | other | unknown\", \"role\": \"who they are here\", \"voice\": \"register, formality, rhythm, humor, slang\", \"relationships\": \"relationships visible in this section\", \"address_forms\": \"how they address others / are addressed\" } ],\n  \"speaker_map\": { \"SPEAKER_00\": \"character name\" },\n  \"glossary\": [ { \"source\": \"name/term\", \"note\": \"meaning or translation guidance\" } ],\n  \"translation_notes\": [ \"consistency notes for translators\" ]\n}\n\nRules: use names that appear in the dialogue when possible; cover every distinct speaker cluster present (skip UNKNOWN in speaker_map unless you can confidently attribute it); mark uncertain inferences as uncertain; be concise (each text field at most ~30 words, at most 15 characters). Output valid JSON only.\n"
+}
+
+fn context_call(move msgs: Vec<ChatMessage>, cfg: Config, max_tokens: u64, stage: str) -> StringOrError needs { LlmBackend } {
+    let req: ChatRequest = ChatRequest {
+        messages: msgs,
+        temperature: cfg.llm_temperature,
+        max_tokens,
+        json_mode: cfg.llm_json_mode,
+    }
+    let resp: ChatResponse = try { LlmBackend.complete(req)? } catch {
+        e => return StringOrError.Err { message: "$stage failed: ${e.message}" },
+    }
+    if resp.finish_reason == "length" {
+        return StringOrError.Err { message: "$stage was truncated (finish_reason=length)" }
+    }
+    parse_json_object(resp.content, stage)
+}
+
+fn build_section_messages(chunk: Vec<Cue>, source_lang: str, index: u64, total: u64) -> Vec<ChatMessage> {
+    let user: str = std.text.with_capacity(16384)
+    user.push("Source language: ")
+    user.push(lang_display(source_lang))
+    user.push("\nFilm section $index of $total.\nDialogue:\n")
+    user.push(dialogue_for_context(chunk))
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(system_msg(section_system_prompt()))
+    msgs.push(user_msg(user))
+    msgs
+}
+
+pub fn synthesis_system_prompt() -> str {
+    "You are a supervising subtitle editor. You will receive compact JSON analyses of consecutive sections of ONE film's dialogue. Merge them into a single concise global source-side translation context. Return ONE JSON object and nothing else, using this shape:\n{\n  \"title_guess\": \"\",\n  \"premise\": \"3-5 sentence summary of the whole film's dialogue\",\n  \"setting\": \"genre, place, period, tone\",\n  \"characters\": [ { \"name\": \"canonical name\", \"aliases\": [], \"importance\": \"major | supporting | minor\", \"gender\": \"male | female | other | unknown\", \"role\": \"...\", \"personality\": \"...\", \"voice\": \"register, formality, rhythm, humor, slang\", \"relationships\": \"...\", \"address_forms\": \"...\" } ],\n  \"speaker_map\": { \"cluster\": \"character name\" },\n  \"glossary\": [ { \"source\": \"...\", \"note\": \"...\" } ],\n  \"translation_notes\": [ \"global consistency rules\" ]\n}\n\nRules:\n- Merge aliases/nicknames of the same person into one character with a canonical name. Keep at most 25 characters; prioritize major characters and anyone with distinctive speech.\n- Keep every field concise (most under 30 words; major character voice/relationship/address notes may be slightly longer). List at most 20 glossary entries and 12 translation notes.\n- Base everything only on the section analyses; never invent plot facts. Output valid JSON only.\n"
+}
+
+fn build_synthesis_messages(sections: Vec<str>, source_lang: str) -> Vec<ChatMessage> {
+    let user: str = std.text.with_capacity(32768)
+    user.push("Source language: ")
+    user.push(lang_display(source_lang))
+    user.push("\n\nSection analyses (JSON), in film order:\n")
+    for i in 0..sections.len() {
+        user.push("--- Section ${i + 1} ---\n")
+        user.push(sections[i])
+        user.push("\n")
+    }
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(system_msg(synthesis_system_prompt()))
+    msgs.push(user_msg(user))
+    msgs
+}
+
+/// Runs the automatic source-context pass. Small inputs (dry runs) use one call; full films use
+/// map-reduce: compact per-section analyses followed by a concise global synthesis, with a
+/// deterministic sectioned fallback if the final synthesis is truncated or invalid.
+pub fn generate_context(cues: Vec<Cue>, source_lang: str, cfg: Config) -> str needs { LlmBackend } fails { AppError } {
+    let chunks: Vec<Vec<Cue>> = chunk_cues_for_context(cues, 12000)
+    if chunks.len() <= 1 {
+        let msgs: Vec<ChatMessage> = build_context_messages(cues, source_lang)
+        match context_call(move msgs, cfg, 8192, "context generation") {
+            .Ok { value } => return value,
+            .Err { message } => fail AppError { message },
+        }
+    }
+    let sections: Vec<str> = Vec.new()
+    let n: u64 = chunks.len()
+    for i in 0..n {
+        let msgs: Vec<ChatMessage> = build_section_messages(chunks[i].clone(), source_lang, i + 1, n)
+        match context_call(move msgs, cfg, 3500, "context section ${i + 1}/$n") {
+            .Ok { value } => sections.push(value),
+            .Err { message } => fail AppError { message },
+        }
+    }
+    let synth_msgs: Vec<ChatMessage> = build_synthesis_messages(sections.clone(), source_lang)
+    match context_call(move synth_msgs, cfg, 8192, "context synthesis") {
+        .Ok { value } => value,
+        .Err { .. } => {
+            let out: str = std.text.with_capacity(32768)
+            out.push("{\"mode\":\"sections\",\"premise\":\"Global synthesis was truncated; use the section analyses below.\",\"characters\":[],\"speaker_map\":{},\"glossary\":[],\"translation_notes\":[\"Context is provided per section below; reconcile names and voices across sections in the target brief.\"],\"sections\":[")
+            for i in 0..sections.len() {
+                if i > 0 { out.push(",") }
+                out.push(sections[i])
+            }
+            out.push("]}")
+            out
+        },
+    }
+}
+
+pub fn brief_system_prompt() -> str {
+    "You are a supervising subtitle translator and adaptation editor. You will receive (1) a source-side context JSON (characters, optional speaker map, glossary, notes; it may be sectioned) and (2) the target language.\n\nProduce ONE JSON object and nothing else that gives translators a compact, authoritative target-language brief:\n{\n  \"target_language\": \"target code and name\",\n  \"character_voices\": [\n    {\n      \"name\": \"character name from the source context\",\n      \"target_name\": \"how this name should be written in the target language/script (conventional transliteration if well known, otherwise natural phonetic rendering)\",\n      \"voice\": \"how this character must sound in the target language: register, formality level, sentence rhythm, vocabulary, humor, era, social class\",\n      \"address\": \"how they address other characters and how others address them, including target-language pronoun/formality choices (e.g. Russian ты/вы, Chinese 你/您 and address terms, English titles), gendered agreement notes where relevant\"\n    }\n  ],\n  \"glossary\": [ { \"source\": \"source term/name\", \"target\": \"required rendering in the target language\" } ],\n  \"translation_notes\": [ \"global rules for this target: script/variant, name order/transliteration convention, formality system, profanity level, keep vs localize cultural references, punctuation/style, concise subtitle phrasing\" ]\n}\n\nRules:\n- Give an entry for every character in the source context. Major characters need the most specific guidance.\n- Make decisions; do not leave options open. Names and terms in the glossary will be used consistently in every subtitle chunk.\n- Respect the target language variant (e.g. zh-Hans means Simplified Chinese; zh-Hant Traditional; ru Russian; en English).\n- Base everything on the source context. Do not invent new plot facts. Output valid JSON only.\n"
+}
+
+pub fn build_brief_messages(context_json: str, target_lang: str) -> Vec<ChatMessage> {
+    let user: str = std.text.with_capacity(context_json.len + 512)
+    user.push("Target language: ")
+    user.push(lang_display(target_lang))
+    user.push(" ($target_lang)\n\nSource context JSON:\n")
+    user.push(context_json)
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(system_msg(brief_system_prompt()))
+    msgs.push(user_msg(user))
+    msgs
+}
+
+/// Runs the per-target translation brief pass. Returns validated JSON text.
+pub fn generate_brief(context_json: str, target_lang: str, cfg: Config) -> str needs { LlmBackend } fails { AppError } {
+    let msgs: Vec<ChatMessage> = build_brief_messages(context_json, target_lang)
+    let req: ChatRequest = ChatRequest {
+        messages: msgs,
+        temperature: cfg.llm_temperature,
+        max_tokens: cfg.llm_max_tokens,
+        json_mode: cfg.llm_json_mode,
+    }
+    let resp: ChatResponse = try { LlmBackend.complete(req)? } catch {
+        e => fail AppError { message: "target brief generation failed: ${e.message}" },
+    }
+    if resp.finish_reason == "length" {
+        fail AppError { message: "target brief generation was truncated (finish_reason=length)" }
+    }
+    match parse_json_object(resp.content, "target brief generation") {
+        .Ok { value } => value,
+        .Err { message } => fail AppError { message },
+    }
+}
+
+// ---------- Existing-subtitle context (Step B: translate) ----------
+
+pub const SUBTITLE_CONTEXT_PROMPT_VERSION: str = "subtitle-context-v1"
+
+pub fn subtitle_context_system_prompt() -> str {
+    "You are a supervising subtitle editor and translator. You will receive the complete text of an EXISTING subtitle file (any language) for a film or show, with cue IDs, timestamps and text. The file may be dialogue-only or may contain SDH sound descriptions in brackets/parentheses, song lyrics with musical notes, signs/on-screen text, speaker labels like NAME:, dash-led multi-speaker cues, or formatting markup. Do NOT filter or remove anything; your job is only to understand the content so translation can be accurate and consistent.\n\nBuild a source-side translation context and return ONE JSON object and nothing else:\n{\n  \"title_guess\": \"likely title or empty\",\n  \"premise\": \"3-5 sentence summary based only on the subtitles\",\n  \"setting\": \"genre, place, period, tone\",\n  \"characters\": [ { \"name\": \"canonical source-language name or stable descriptive label\", \"aliases\": [\"other names/nicknames\"], \"importance\": \"major | supporting | minor\", \"gender\": \"male | female | other | unknown\", \"role\": \"who they are\", \"personality\": \"traits relevant to how they speak\", \"voice\": \"register, formality, rhythm, humor, slang\", \"relationships\": \"relationships and address terms\", \"address_forms\": \"how they address others and are addressed\" } ],\n  \"glossary\": [ { \"source\": \"proper name or recurring term\", \"note\": \"meaning/pronunciation/translation guidance\" } ],\n  \"translation_notes\": [ \"consistency notes: tone, songs/SDH conventions, recurring jokes, register, honorifics, terminology\" ]\n}\n\nRules:\n- Identify characters from names, forms of address, content and speaker labels where available; there are no reliable diarization clusters.\n- If the subtitle language is not stated, infer it and reflect it in your understanding.\n- Note how songs/lyrics, SDH descriptions, signs and speaker labels are represented so translation can preserve those conventions.\n- Keep it concise: at most 25 characters, most fields under ~30 words, at most 20 glossary entries and 12 notes. Never invent plot facts. Output valid JSON only.\n"
+}
+
+pub fn subtitle_section_system_prompt() -> str {
+    "You are a supervising subtitle editor analyzing ONE SECTION of an EXISTING subtitle file (not the whole file). The text may include SDH descriptions, lyrics, signs, speaker labels or formatting markup; do not filter it. Return ONE compact JSON object and nothing else:\n{\n  \"section_summary\": \"2-3 sentences on what happens in this section\",\n  \"characters\": [ { \"name\": \"canonical name or descriptive label\", \"aliases\": [], \"importance\": \"major | supporting | minor\", \"gender\": \"male | female | other | unknown\", \"role\": \"who they are here\", \"voice\": \"register, formality, rhythm, humor, slang\", \"relationships\": \"relationships visible here\", \"address_forms\": \"how they address others / are addressed\" } ],\n  \"glossary\": [ { \"source\": \"name/term\", \"note\": \"meaning or translation guidance\" } ],\n  \"translation_notes\": [ \"consistency or formatting notes for translators\" ]\n}\n\nRules: extract names and recurring terms that appear in the text; note recurring lyrics/SDH/sign conventions if present; be concise (most fields under ~30 words, at most 15 characters). Base everything only on the section. Output valid JSON only.\n"
+}
+
+priv fn source_label(source_lang: str) -> str {
+    if source_lang.len() == 0 || source_lang == "und" || source_lang == "auto" {
+        "auto-detect from the subtitle text".clone()
+    } else {
+        "${lang_display(source_lang)} ($source_lang)".clone()
+    }
+}
+
+fn build_subtitle_context_messages(cues: Vec<Cue>, source_lang: str) -> Vec<ChatMessage> {
+    let user: str = std.text.with_capacity(65536)
+    user.push("Source language: ")
+    user.push(source_label(source_lang))
+    user.push("\nExisting subtitles:\n")
+    user.push(dialogue_for_context(cues))
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(system_msg(subtitle_context_system_prompt()))
+    msgs.push(user_msg(user))
+    msgs
+}
+
+fn build_subtitle_section_messages(chunk: Vec<Cue>, source_lang: str, index: u64, total: u64) -> Vec<ChatMessage> {
+    let user: str = std.text.with_capacity(16384)
+    user.push("Source language: ")
+    user.push(source_label(source_lang))
+    user.push("\nSubtitle section $index of $total.\nSubtitles:\n")
+    user.push(dialogue_for_context(chunk))
+    let msgs: Vec<ChatMessage> = Vec.new()
+    msgs.push(system_msg(subtitle_section_system_prompt()))
+    msgs.push(user_msg(user))
+    msgs
+}
+
+/// Source context pass for an existing subtitle file. Same single-call / map-reduce / sectioned
+/// fallback behavior as generate_context, adapted to subtitles that must not be filtered.
+pub fn generate_subtitle_context(cues: Vec<Cue>, source_lang: str, cfg: Config) -> str needs { LlmBackend } fails { AppError } {
+    let chunks: Vec<Vec<Cue>> = chunk_cues_for_context(cues, 12000)
+    if chunks.len() <= 1 {
+        let msgs: Vec<ChatMessage> = build_subtitle_context_messages(cues, source_lang)
+        match context_call(move msgs, cfg, 8192, "subtitle context generation") {
+            .Ok { value } => return value,
+            .Err { message } => fail AppError { message },
+        }
+    }
+    let sections: Vec<str> = Vec.new()
+    let n: u64 = chunks.len()
+    for i in 0..n {
+        let msgs: Vec<ChatMessage> = build_subtitle_section_messages(chunks[i].clone(), source_lang, i + 1, n)
+        match context_call(move msgs, cfg, 3500, "subtitle context section ${i + 1}/$n") {
+            .Ok { value } => sections.push(value),
+            .Err { message } => fail AppError { message },
+        }
+    }
+    let synth_msgs: Vec<ChatMessage> = build_synthesis_messages(sections.clone(), source_lang)
+    match context_call(move synth_msgs, cfg, 8192, "subtitle context synthesis") {
+        .Ok { value } => value,
+        .Err { .. } => {
+            let out: str = std.text.with_capacity(32768)
+            out.push("{\"mode\":\"sections\",\"premise\":\"Global synthesis was truncated; use the section analyses below.\",\"characters\":[],\"glossary\":[],\"translation_notes\":[\"Context is provided per section below; reconcile names and voices across sections in the target brief.\"],\"sections\":[")
+            for i in 0..sections.len() {
+                if i > 0 { out.push(",") }
+                out.push(sections[i])
+            }
+            out.push("]}")
+            out
+        },
+    }
+}

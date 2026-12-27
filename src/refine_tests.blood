@@ -1,0 +1,77 @@
+namespace subtitleme
+
+layer FakeRefiner.Good: LlmBackend {
+    fn complete(req: ChatRequest) -> ChatResponse fails { LlmError } {
+        if req.messages.len() == 0 { fail LlmError { message: "no messages" } }
+        // Two-cue test fixture: correct spelling and punctuation.
+        let payload = "{\"refined\":[{\"id\":1,\"text\":\"Hello, world.\"},{\"id\":2,\"text\":\"How are you?\"}]}"
+        ChatResponse { content: payload.clone(), finish_reason: "stop".clone(), prompt_tokens: 1, completion_tokens: 1 }
+    }
+}
+
+layer FakeRefiner.Bad: LlmBackend {
+    fn complete(req: ChatRequest) -> ChatResponse fails { LlmError } {
+        ChatResponse { content: "this is not json".clone(), finish_reason: "stop".clone(), prompt_tokens: 1, completion_tokens: 1 }
+    }
+}
+
+test "parse and validate refinement replies" {
+    let cues: Vec<Cue> = Vec.new()
+    cues.push(new_cue(1, 0, 1000, "helo".clone()))
+    cues.push(new_cue(2, 1000, 2000, "wrld".clone()))
+    let raw = "```json\n{\"refined\":[{\"id\":1,\"text\":\"hello\"},{\"id\":2,\"text\":\"world\"}]}\n```"
+    let parsed = parse_refinement_reply(raw)
+    assert parsed.ok
+    assert validate_refinement_items(cues.clone(), parsed) == ""
+    let missing = parse_refinement_reply("{\"refined\":[{\"id\":1,\"text\":\"hello\"}]}")
+    assert validate_refinement_items(cues.clone(), missing).contains("expected 2")
+    let empty = parse_refinement_reply("{\"refined\":[{\"id\":1,\"text\":\"   \"},{\"id\":2,\"text\":\"world\"}]}")
+    assert validate_refinement_items(cues.clone(), empty).contains("empty refined cue")
+    let extra = parse_refinement_reply("{\"refined\":[{\"id\":1,\"text\":\"a\"},{\"id\":2,\"text\":\"b\"},{\"id\":3,\"text\":\"c\"}]}")
+    assert validate_refinement_items(cues, extra).contains("expected 2")
+}
+
+test "refine_source_cues updates only text and keeps timings/ids" {
+    let cfg = default_config()
+    let cues: Vec<Cue> = Vec.new()
+    cues.push(new_cue(1, 0, 1000, "helo".clone()))
+    cues.push(new_cue(2, 1000, 2500, "wrld".clone()))
+    cues[1].speaker = "SPEAKER_00".clone()
+    provide { std.sys.MemFs, FakeRefiner.Good } {
+        let res = refine_source_cues(cues, "{}".clone(), "en".clone(), cfg, "refine-cache".clone())?
+        assert res.fallback_chunks == 0
+        assert res.cues.len() == 2
+        assert res.cues[0].source == "Hello, world."
+        assert res.cues[1].source == "How are you?"
+        assert res.cues[0].start_ms == 0 && res.cues[0].end_ms == 1000
+        assert res.cues[1].start_ms == 1000 && res.cues[1].end_ms == 2500
+        assert res.cues[1].speaker == "SPEAKER_00"
+    }
+}
+
+test "refine_source_cues falls back to original text when LLM reply is invalid" {
+    let cfg = default_config()
+    let cues: Vec<Cue> = Vec.new()
+    cues.push(new_cue(1, 0, 1000, "helo".clone()))
+    cues.push(new_cue(2, 1000, 2000, "wrld".clone()))
+    provide { std.sys.MemFs, FakeRefiner.Bad } {
+        let res = refine_source_cues(cues, "{}".clone(), "en".clone(), cfg, "refine-cache".clone())?
+        assert res.fallback_chunks == 2
+        assert res.cues[0].source == "helo"
+        assert res.cues[1].source == "wrld"
+    }
+}
+
+test "refinement chunking keeps order and skips dropped cues" {
+    let cues: Vec<Cue> = Vec.new()
+    for i in 1..=5u64 {
+        let c = new_cue(i, i * 1000, i * 1000 + 500, "0123456789012345678901234567890123456789".clone())
+        cues.push(c)
+    }
+    cues[1].keep = false
+    let chunks = chunk_cues_for_refine(cues, 150)
+    assert chunks.len() == 2
+    assert chunks[0].len() == 2
+    assert chunks[1].len() == 2
+    assert chunks[0][1].id == 3
+}

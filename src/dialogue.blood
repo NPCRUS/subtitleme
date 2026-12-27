@@ -1,0 +1,433 @@
+namespace subtitleme
+
+pub fn has_word_chars(s: str) -> bool {
+    for c in s.chars() {
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 0x80 && c != 0x2018 && c != 0x2019 && c != 0x201C && c != 0x201D && c != 0x2026 && c != 0x2014 && c != 0x2013 && !(c >= 0x2669 && c <= 0x266F)) {
+            return true
+        }
+    }
+    false
+}
+
+fn ends_sentence(s: str) -> bool {
+    let t: str = std.text.trim_end(s)
+    let n: u64 = t.len()
+    if n == 0 { return false }
+    let last: u8 = t.byte(n - 1)
+    if last == '.' || last == '!' || last == '?' || last == ';' { return true }
+    if n >= 3 {
+        let a: u8 = t.byte(n - 3)
+        let b: u8 = t.byte(n - 2)
+        let c: u8 = t.byte(n - 1)
+        // 。 (E3 80 82), ！ (EF BC 81), ？ (EF BC 9F), … (E2 80 A6)
+        if a == 0xE3 && b == 0x80 && c == 0x82 { return true }
+        if a == 0xEF && b == 0xBC && (c == 0x81 || c == 0x9F) { return true }
+        if a == 0xE2 && b == 0x80 && c == 0xA6 { return true }
+    }
+    false
+}
+
+fn token_in_speech(tok: AsrToken, analysis: AudioAnalysis) -> bool {
+    if analysis.speech.len() == 0 { return true }
+    let mid: u64 = tok.start_ms + (tok.end_ms - tok.start_ms) / 2
+    for s in analysis.speech {
+        if mid + 250 >= s.start_ms && mid <= s.end_ms + 250 { return true }
+    }
+    false
+}
+
+/// Builds subtitle cues from whisper tokens. Tokens are grouped at sentence punctuation,
+/// pauses, speaker changes, and display-width limits.
+pub fn build_cues_from_transcript(tr: Transcript, analysis: AudioAnalysis) -> Vec<Cue> {
+    let out: Vec<Cue> = Vec.new()
+    let cur_text: str = std.text.with_capacity(256)
+    let cur_start: u64 = 0
+    let cur_end: u64 = 0
+    let cur_speaker: str = "".clone()
+    let cur_tok_count: u64 = 0
+    let next_id: u64 = 1
+
+    if tr.tokens.len() > 0 {
+        for tok in tr.tokens {
+            if !token_in_speech(tok, analysis) { continue }
+            let raw: str = tok.text.clone()
+            if raw.len() == 0 { continue }
+            let clean_tok: str = replace_all(raw, "\n", " ")
+            let word_start: bool = clean_tok.starts_with(" ")
+            if cur_tok_count > 0 {
+                let gap: u64 = if tok.start_ms > cur_end { tok.start_ms - cur_end } else { 0 }
+                let duration: u64 = if cur_end > cur_start { cur_end - cur_start } else { 0 }
+                let width: u64 = display_width(cur_text)
+                let ended: bool = ends_sentence(cur_text)
+                let tok_spk: str = dominant_speaker(analysis, tok.start_ms, tok.end_ms) ?? "".clone()
+                // Never split inside a word: subword tokens without a leading space continue the current word.
+                // At a real word start, split on sentence end, long pause, speaker change, or size limits.
+                // Without spaces (e.g. Chinese), only sentence punctuation or hard limits create a boundary.
+                let speaker_changed: bool = word_start && cur_speaker.len() > 0 && tok_spk.len() > 0 && tok_spk != cur_speaker && duration > 800
+                let split: bool = (word_start && ((ended && (gap > 400 || duration > 1500 || width >= 20)) || gap > 1200 || duration > 6500 || width >= 76)) || speaker_changed || width >= 88
+                if split {
+                    flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out)
+                    cur_text.clear()
+                    cur_tok_count = 0
+                    cur_start = 0
+                    cur_end = 0
+                }
+            }
+            let add: str = if cur_tok_count == 0 { std.text.trim_start(clean_tok).clone() } else { clean_tok.clone() }
+            cur_text.push(add)
+            if cur_tok_count == 0 {
+                cur_start = tok.start_ms
+                cur_speaker = dominant_speaker(analysis, tok.start_ms, tok.end_ms) ?? "".clone()
+            }
+            cur_end = if tok.end_ms > cur_end { tok.end_ms } else { cur_end }
+            cur_tok_count += 1
+        }
+        if cur_tok_count > 0 {
+            flush_b1_cue(cur_text, cur_start, cur_end, cur_speaker, analysis, mut next_id, mut out)
+        }
+    } else {
+        // Segment fallback when no token timestamps are available.
+        for seg in tr.segments {
+            let txt: str = collapse_spaces(strip_markup(seg.text))
+            if !has_word_chars(txt) { continue }
+            let spk: str = dominant_speaker(analysis, seg.start_ms, seg.end_ms) ?? "UNKNOWN".clone()
+            out.push(new_cue(next_id, seg.start_ms, seg.end_ms, txt))
+            out[next_id - 1].speaker = spk
+            next_id += 1
+        }
+    }
+    fix_timings(merge_dangling_cues(out))
+}
+
+/// Merges a cue that starts mid-sentence (lowercase letter, comma, closing punctuation) into the
+/// previous cue when the result stays within one subtitle line budget. Fixes Whisper pause splits
+/// like "Какая разница," / "дочь моя.".
+pub fn merge_dangling_cues(cues: Vec<Cue>) -> Vec<Cue> {
+    let out: Vec<Cue> = Vec.new()
+    for c in cues {
+        let txt: str = std.text.trim_start(c.source).clone()
+        let starts_mid: bool = starts_mid_sentence(txt.clone())
+        if out.len() > 0 && starts_mid && c.keep {
+            let i: u64 = out.len() - 1
+            let prev_w: u64 = display_width(out[i].source)
+            let add_w: u64 = display_width(txt.clone())
+            let prev_dur: u64 = out[i].end_ms - out[i].start_ms
+            let merged_dur: u64 = if c.end_ms > out[i].end_ms { c.end_ms - out[i].start_ms } else { prev_dur }
+            if prev_w + add_w <= 88 && merged_dur <= 9000 {
+                out[i].source.push(" ")
+                out[i].source.push(txt)
+                if c.end_ms > out[i].end_ms { out[i].end_ms = c.end_ms }
+            } else {
+                out.push(c.clone())
+            }
+        } else {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+priv fn starts_mid_sentence(t: str) -> bool {
+    if t.len() == 0 { return false }
+    let chars = t.chars()
+    let first: u32 = match chars.next() { .Some(ch) => ch, .None => return false }
+    if first >= 97 && first <= 122 { return true }        // a-z
+    if first >= 0x430 && first <= 0x44F { return true }   // Cyrillic а-я
+    if first == 0x451 || first == 0x9 || first == 0xAB { return true } // ё, tab, «
+    if first == 44 || first == 46 || first == 63 || first == 33 || first == 59 || first == 58 || first == 41 || first == 0x2026 || first == 0xBB { return true }
+    false
+}
+
+priv fn flush_b1_cue(text: str, start_ms: u64, end_ms: u64, speaker_hint: str, analysis: AudioAnalysis, mut next_id: u64, mut out: Vec<Cue>) {
+    let txt: str = collapse_spaces(strip_markup(text))
+    if !has_word_chars(txt) { return }
+    let mut_end: u64 = if end_ms > start_ms + 300 { end_ms } else { start_ms + 900 }
+    let spk: str = if speaker_hint.len() > 0 { speaker_hint.clone() } else { dominant_speaker(analysis, start_ms, mut_end) ?? "UNKNOWN".clone() }
+    let c: Cue = new_cue(next_id, start_ms, mut_end, txt)
+    c.speaker = spk
+    out.push(c)
+    next_id += 1
+}
+
+/// Makes cue timings monotonic and non-overlapping.
+pub fn fix_timings(cues: Vec<Cue>) -> Vec<Cue> {
+    let out: Vec<Cue> = Vec.new()
+    for c in cues {
+        let mut_nc: Cue = c.clone()
+        if mut_nc.end_ms <= mut_nc.start_ms + 200 { mut_nc.end_ms = mut_nc.start_ms + 800 }
+        if out.len() > 0 {
+            let prev_idx: u64 = out.len() - 1
+            let prev_start: u64 = out[prev_idx].start_ms
+            if mut_nc.start_ms < out[prev_idx].end_ms {
+                // Clamp the previous cue to this cue's start when that leaves a readable span.
+                if mut_nc.start_ms > prev_start + 400 {
+                    out[prev_idx].end_ms = mut_nc.start_ms
+                } else {
+                    mut_nc.start_ms = out[prev_idx].end_ms
+                    if mut_nc.end_ms < mut_nc.start_ms + 400 { mut_nc.end_ms = mut_nc.start_ms + 800 }
+                }
+            }
+        }
+        out.push(mut_nc)
+    }
+    out
+}
+
+/// Removes bracketed SDH descriptions like [door slams] or [music] from text.
+pub fn remove_bracket_tags(raw: str) -> str {
+    let out: str = std.text.with_capacity(raw.len)
+    let in_bracket: bool = false
+    let in_note: bool = false
+    for c in raw.chars() {
+        if c == '[' { in_bracket = true; continue }
+        if c == ']' && in_bracket { in_bracket = false; continue }
+        if c == '♪' || c == '♫' || c == '♬' { in_note = true; continue }
+        if in_note {
+            // Notes often wrap lyrics like ♪ text ♪; keep the text, drop the symbol.
+            in_note = false
+        }
+        if !in_bracket { std.text.push_scalar(mut out, c) }
+    }
+    collapse_spaces(out)
+}
+
+pub fn is_sung_region(analysis: AudioAnalysis, start_ms: u64, end_ms: u64) -> bool {
+    let singing: f64 = 0.0
+    let speech: f64 = 0.0
+    for w in analysis.tags {
+        if overlap_ms(start_ms, end_ms, w.start_ms, w.end_ms) == 0 { continue }
+        for e in w.events {
+            if e.name == "Singing" || e.name == "Choir" || e.name == "Vocal music" {
+                if e.prob > singing { singing = e.prob }
+            }
+            if e.name == "Speech" || e.name == "Male speech, man speaking" || e.name == "Female speech, woman speaking" || e.name == "Conversation" {
+                if e.prob > speech { speech = e.prob }
+            }
+        }
+    }
+    singing >= 0.30 && singing > speech
+}
+
+/// Assigns speakers for path B cues after ASR.
+pub fn prefilter_transcript_cues(cues: Vec<Cue>, analysis: AudioAnalysis) -> Vec<Cue> {
+    let out: Vec<Cue> = Vec.new()
+    for c in cues {
+        let mut_nc: Cue = c.clone()
+        let cleaned: str = remove_bracket_tags(c.source)
+        if !has_word_chars(cleaned) {
+            mut_nc.keep = false
+            mut_nc.kind = "nonspeech".clone()
+            mut_nc.reason = "no spoken words after cleanup".clone()
+        } else {
+            mut_nc.source = cleaned
+            if mut_nc.speaker.len() == 0 { mut_nc.speaker = "UNKNOWN".clone() }
+            if is_sung_region(analysis, c.start_ms, c.end_ms) {
+                mut_nc.kind = "song_candidate".clone()
+            }
+        }
+        out.push(mut_nc)
+    }
+    out
+}
+
+// ---------- LLM dialogue-only classifier ----------
+
+pub fn filter_system_prompt() -> str {
+    "You are a subtitle dialogue classifier. You will receive numbered lines that were extracted from a film's audio or existing subtitles. Identify ONLY lines that are NOT spoken dialogue, so they can be excluded from a dialogue-only subtitle track.\n\nNon-dialogue includes:\n- sung lyrics, songs, raps, chants, musical numbers (including lines that sound like verse/rhyme and come from singing);\n- pure sound-effect descriptions, SDH tags, on-screen signs/text, credits, or narrator-read titles;\n- non-lexical vocal noises with no communicative words (screams, coughs, grunts) when they are not part of dialogue;\n- gibberish or hallucinated transcription.\n\nSpoken dialogue includes ordinary conversation, narration by a character, voice-over, phone calls, radio/TV speech that is part of the story, and short but meaningful spoken replies (\"Yes.\", \"What?\", \"Stop!\").\n\nBe conservative: when genuinely unsure, KEEP the line. Return ONE JSON object and nothing else:\n{\"drop\":[{\"id\":<cue id>,\"kind\":\"song|sdh|sign|noise|hallucination|other\",\"reason\":\"short reason\"}]}\nIf every line is spoken dialogue, return {\"drop\":[]}.\n"
+}
+
+pub struct DropItem {
+    pub id: u64,
+    pub kind: str,
+    pub reason: str,
+}
+
+pub fn parse_drop_reply(raw: str) -> Vec<DropItem> {
+    let out: Vec<DropItem> = Vec.new()
+    let js: str = match extract_json_block(raw) { .Some(v) => v, .None => return out }
+    let c: std.json.Cursor = std.json.Cursor.new(js)
+    let drop_opt: Option<std.json.Cursor> = try { c.get_field("drop")? } catch { _ => .None }
+    let arr: std.json.Cursor = match drop_opt { .Some(a) => a, .None => return out }
+    let more: bool = true
+    while more {
+        let nxt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match nxt {
+            .Some(el) => {
+                let id_opt: Option<u64> = try { el.opt_u64("id")? } catch { _ => .None }
+                match id_opt {
+                    .Some(id) => {
+                        let kind: str = try { el.str_or("kind", "other")? } catch { _ => "other".clone() }
+                        let reason: str = try { el.str_or("reason", "classified as non-dialogue")? } catch { _ => "classified as non-dialogue".clone() }
+                        out.push(DropItem { id, kind, reason })
+                    },
+                    .None => (),
+                }
+            },
+            .None => more = false,
+        }
+    }
+    out
+}
+
+/// Drops Whisper repetition loops: a normalized line repeated >= 4 times inside a 3-minute span
+/// (or >= 8 times anywhere) is treated as a hallucination/loop rather than dialogue.
+pub fn drop_repetition_loops(cues: Vec<Cue>) -> Vec<Cue> {
+    let n: u64 = cues.len()
+    let keys: Vec<str> = Vec.new()
+    for i in 0..n {
+        if cues[i].keep { keys.push(norm_repeat_key(cues[i].source.clone())) } else { keys.push("".clone()) }
+    }
+    let flags: Vec<bool> = Vec.filled(n, false)
+    let reasons: Vec<str> = Vec.filled(n, "".clone())
+    for i in 0..n {
+        if !cues[i].keep || keys[i].len() < 8 { continue }
+        let mut_count: u64 = 0
+        let mut_first: u64 = u64.MAX
+        let mut_last: u64 = 0
+        for j in 0..n {
+            if cues[j].keep && keys[j] == keys[i] {
+                mut_count += 1
+                if cues[j].start_ms < mut_first { mut_first = cues[j].start_ms }
+                if cues[j].start_ms > mut_last { mut_last = cues[j].start_ms }
+            }
+        }
+        let span: u64 = if mut_last >= mut_first && mut_first != u64.MAX { mut_last - mut_first } else { 0 }
+        if mut_count >= 4 && (span <= 180000 || mut_count >= 8) {
+            flags[i] = true
+            reasons[i] = "repeated line loop (${mut_count} occurrences)".clone()
+        }
+    }
+    let out: Vec<Cue> = Vec.new()
+    for i in 0..n {
+        let c: Cue = cues[i].clone()
+        if flags[i] {
+            c.keep = false
+            c.kind = "hallucination".clone()
+            c.reason = reasons[i].clone()
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn norm_repeat_key(raw: str) -> str {
+    let out: str = std.text.with_capacity(raw.len + 8)
+    let pending: bool = false
+    for c0 in raw.chars() {
+        let c: u32 = if c0 >= 0x410 && c0 <= 0x42F { c0 + 32 } else if c0 == 0x401 { 0x451 } else if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 }
+        let keep: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 0x430 && c <= 0x44F) || c == 0x451 ||
+            (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0xAC00 && c <= 0xD7A3) ||
+            (c >= 0x80 && c != 0x2018 && c != 0x2019 && c != 0x201C && c != 0x201D && c != 0x2026 && c != 0x2014 && c != 0x2013 && !(c >= 0x2000 && c <= 0x206F) && !(c >= 0x3000 && c <= 0x303F) && !(c >= 0xFF00 && c <= 0xFF65))
+        if keep {
+            if pending && out.len() > 0 { std.text.push_scalar(mut out, 32) }
+            pending = false
+            std.text.push_scalar(mut out, c)
+        } else if out.len() > 0 {
+            pending = true
+        }
+    }
+    out
+}
+
+/// LLM pass: drops sung lyrics and other non-dialogue lines. Ambiguous lines stay.
+pub fn classify_voice_only(cues: Vec<Cue>, source_lang: str, cfg: Config) -> Vec<Cue> needs { LlmBackend } fails { AppError } {
+    let cues2: Vec<Cue> = drop_repetition_loops(cues)
+    let kept: Vec<Cue> = Vec.new()
+    for c in cues2.clone() { if c.keep { kept.push(c.clone()) } }
+    if kept.len() == 0 { return cues2 }
+    // Small batches keep classification output short (large drop lists were getting truncated).
+    let batches: Vec<Vec<Cue>> = Vec.new()
+    let cur: Vec<Cue> = Vec.new()
+    let cur_chars: u64 = 0
+    for c in kept {
+        let clen: u64 = c.source.len() + 24
+        if cur.len() > 0 && cur_chars + clen > 12000 {
+            batches.push(cur.clone())
+            cur.clear()
+            cur_chars = 0
+        }
+        cur.push(c.clone())
+        cur_chars += clen
+    }
+    if cur.len() > 0 { batches.push(cur) }
+    let drops: Vec<DropItem> = Vec.new()
+    for batch in batches {
+        let drops_batch: Vec<DropItem> = classify_batch_resilient(batch, source_lang, cfg)?
+        for d in drops_batch { drops.push(d.clone()) }
+    }
+    let out: Vec<Cue> = Vec.new()
+    for c in cues2 {
+        let nc: Cue = c.clone()
+        if nc.keep {
+            for d in drops {
+                if d.id == nc.id {
+                    nc.keep = false
+                    nc.kind = if d.kind.len() > 0 { d.kind.clone() } else { "other".clone() }
+                    nc.reason = if d.reason.len() > 0 { d.reason.clone() } else { "classified as non-dialogue".clone() }
+                }
+            }
+        }
+        out.push(nc)
+    }
+    out
+}
+
+priv fn classify_batch_resilient(batch: Vec<Cue>, source_lang: str, cfg: Config) -> Vec<DropItem> needs { LlmBackend } fails { AppError } {
+    if batch.len() == 0 { return Vec.new() }
+    let user: str = std.text.with_capacity(4096)
+    user.push("Source language: ")
+    user.push(lang_display(source_lang))
+    user.push("\nLines:\n")
+    for c in batch {
+        user.push("[")
+        std.text.push_u64(mut user, c.id)
+        user.push("] ")
+        if c.kind == "song_candidate" { user.push("[audio suggests singing/music] ") }
+        user.push(c.source)
+        user.push("\n")
+    }
+    let attempt: u64 = 0
+    while attempt < 2 {
+        let msgs: Vec<ChatMessage> = Vec.new()
+        msgs.push(system_msg(filter_system_prompt()))
+        msgs.push(user_msg(user.clone()))
+        if attempt > 0 {
+            msgs.push(system_msg("Your previous reply was not valid JSON of the required shape. Reply again with ONLY {\"drop\":[...]} using ids from the provided lines (or {\"drop\":[]})."))
+        }
+        let req: ChatRequest = ChatRequest { messages: msgs, temperature: 0.0, max_tokens: cfg.llm_max_tokens, json_mode: cfg.llm_json_mode }
+        let resp: ChatResponse = try { LlmBackend.complete(req)? } catch {
+            e => fail AppError { message: "dialogue-only classification failed: ${e.message}" },
+        }
+        // Truncated classification output: split the batch rather than trusting a partial drop list.
+        if resp.finish_reason == "length" {
+            return classify_split(batch, source_lang, cfg)?
+        }
+        match extract_json_block(resp.content) {
+            .Some(js) => {
+                if std.text.trim(js).starts_with("{") {
+                    return parse_drop_reply(js)
+                }
+            },
+            .None => (),
+        }
+        attempt += 1
+    }
+    // Still malformed: split if possible; a single cue is kept (conservative fallback).
+    if batch.len() > 1 {
+        return classify_split(batch, source_lang, cfg)?
+    }
+    Vec.new()
+}
+
+priv fn classify_split(batch: Vec<Cue>, source_lang: str, cfg: Config) -> Vec<DropItem> needs { LlmBackend } fails { AppError } {
+    if batch.len() <= 1 { return Vec.new() }
+    let mid: u64 = batch.len() / 2
+    let left: Vec<Cue> = batch.slice(0, mid)
+    let right: Vec<Cue> = batch.slice(mid, batch.len())
+    let out: Vec<DropItem> = Vec.new()
+    let a: Vec<DropItem> = classify_batch_resilient(left, source_lang.clone(), cfg.clone())?
+    for d in a { out.push(d.clone()) }
+    let b: Vec<DropItem> = classify_batch_resilient(right, source_lang, cfg)?
+    for d in b { out.push(d.clone()) }
+    out
+}

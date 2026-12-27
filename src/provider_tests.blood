@@ -1,0 +1,72 @@
+namespace subtitleme
+
+/// Stateless test double for LlmBackend, keyed only on the prompt contents.
+layer FakeLlm.Stateless: LlmBackend {
+    fn complete(req: ChatRequest) -> ChatResponse fails { LlmError } {
+        if req.messages.len() == 0 {
+            fail LlmError { message: "no messages" }
+        }
+        let sys: str = req.messages[0].content.clone()
+        if sys.contains("dialogue classifier") {
+            return ChatResponse { content: "{\"drop\":[]}".clone(), finish_reason: "stop".clone(), prompt_tokens: 1, completion_tokens: 1 }
+        }
+        if sys.contains("adaptation editor") {
+            return ChatResponse { content: "{\"target_language\":\"English\",\"character_voices\":[{\"name\":\"Anna\",\"target_name\":\"Anna\",\"voice\":\"warm\",\"address\":\"informal\"}],\"glossary\":[],\"translation_notes\":[]}".clone(), finish_reason: "stop".clone(), prompt_tokens: 1, completion_tokens: 1 }
+        }
+        if sys.contains("supervising subtitle editor") {
+            return ChatResponse { content: "{\"premise\":\"A test film.\",\"characters\":[{\"name\":\"Anna\",\"importance\":\"major\"}],\"speaker_map\":{\"SPEAKER_00\":\"Anna\"},\"glossary\":[],\"translation_notes\":[]}".clone(), finish_reason: "stop".clone(), prompt_tokens: 1, completion_tokens: 1 }
+        }
+        // Translation request. A repair turn (third message) returns a complete reply; the first
+        // attempt intentionally omits cue 2 to exercise validation + retry.
+        if req.messages.len() >= 3 {
+            return ChatResponse { content: "{\"translations\":[{\"id\":1,\"text\":\"One\"},{\"id\":2,\"text\":\"Two\"}]}".clone(), finish_reason: "stop".clone(), prompt_tokens: 1, completion_tokens: 1 }
+        }
+        ChatResponse { content: "{\"translations\":[{\"id\":1,\"text\":\"One\"}]}".clone(), finish_reason: "stop".clone(), prompt_tokens: 1, completion_tokens: 1 }
+    }
+}
+
+test "context, brief and translation run against an injected fake LLM" {
+    let cfg = default_config()
+    cfg.to = "en".clone()
+    let cues: Vec<Cue> = Vec.new()
+    let a = new_cue(1, 0, 1000, "Привет.".clone())
+    a.speaker = "SPEAKER_00".clone()
+    let b = new_cue(2, 1000, 2000, "Как дела?".clone())
+    b.speaker = "SPEAKER_00".clone()
+    cues.push(a)
+    cues.push(b)
+    provide { FakeLlm.Stateless } {
+        let ctx = generate_context(cues.clone(), "ru".clone(), cfg)?
+        assert ctx.contains("Anna")
+        let brief = generate_brief(ctx.clone(), "en".clone(), cfg)?
+        assert brief.contains("warm")
+        let items = translate_chunk(cues.clone(), Vec.new(), ctx, brief, "ru".clone(), "en".clone(), cfg)?
+        assert items.len() == 2
+        assert items[0].text == "One"
+        assert items[1].text == "Two"
+    }
+}
+
+test "translation validation retry repairs a bad reply via the provider" {
+    let cfg = default_config()
+    cfg.to = "en".clone()
+    let cues: Vec<Cue> = Vec.new()
+    cues.push(new_cue(1, 0, 1000, "Один".clone()))
+    cues.push(new_cue(2, 1000, 2000, "Два".clone()))
+    provide { FakeLlm.Stateless } {
+        let items = translate_chunk(cues, Vec.new(), "{}".clone(), "{}".clone(), "ru".clone(), "en".clone(), cfg)?
+        assert items.len() == 2
+        assert items[1].text == "Two"
+    }
+}
+
+test "dialogue classifier passthrough keeps all cues with a fake LLM" {
+    let cfg = default_config()
+    let cues: Vec<Cue> = Vec.new()
+    cues.push(new_cue(1, 0, 1000, "Keep me".clone()))
+    provide { FakeLlm.Stateless } {
+        let out = classify_voice_only(cues, "en".clone(), cfg)?
+        assert out.len() == 1
+        assert out[0].keep
+    }
+}

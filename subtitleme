@@ -1,0 +1,13 @@
+#!/bin/sh
+# Launcher for the SubtitleMe binary assembled in this repository.
+# Keeps all runtime libraries and models local to the checkout.
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export SUBTITLEME_HOME="$DIR"
+if [ -z "${DEEPSEEK_API_KEY:-}" ] && [ -f "$DIR/.env" ]; then
+  set -a
+  . "$DIR/.env"
+  set +a
+fi
+export LD_LIBRARY_PATH="$DIR/vendor/audio/shared/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$DIR/bin/subtitleme" "$@"

@@ -1,0 +1,447 @@
+namespace subtitleme
+
+// ============================================================================
+// generate --dry-run: sample-scoped source-language preview (no translation, no mux)
+// ============================================================================
+
+@derive(Copy)
+pub struct SampleWindow {
+    pub id: u64,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+pub fn select_sample_count(cfg: Config, duration_ms: u64, window_ms: u64) -> u64 {
+    if duration_ms <= window_ms { return 1 }
+    let max_n: u64 = duration_ms / (window_ms + window_ms / 2)
+    let n: u64 = if max_n == 0 { 1 } else if max_n < cfg.samples { max_n } else { cfg.samples }
+    if n == 0 { 1 } else { n }
+}
+
+/// Picks N non-overlapping windows spread across the runtime, each moved to a nearby
+/// speech-dense position.
+pub fn select_windows(cfg: Config, duration_ms: u64, regions: Vec<SpeechRegion>) -> Vec<SampleWindow> {
+    let out: Vec<SampleWindow> = Vec.new()
+    if duration_ms == 0 { return out }
+    let req_window: u64 = cfg.sample_seconds * 1000u64
+    let window: u64 = if req_window > duration_ms { duration_ms } else { req_window }
+    let n: u64 = select_sample_count(cfg, duration_ms, window)
+    if n == 1 {
+        out.push(SampleWindow { id: 1, start_ms: 0, end_ms: window })
+        return out
+    }
+    let max_start: u64 = if duration_ms > window { duration_ms - window } else { 0 }
+    let step: u64 = 2000u64
+    let chosen: Vec<SampleWindow> = Vec.new()
+    for k in 0..n {
+        let q_center: u64 = duration_ms * (2u64 * k + 1u64) / (2u64 * n)
+        let half: u64 = duration_ms / (2u64 * n)
+        let lo0: u64 = if q_center > (window / 2 + half) { q_center - window / 2 - half } else { 0 }
+        let hi0: u64 = q_center + half
+        let lo: u64 = if lo0 > max_start { max_start } else { lo0 }
+        let hi: u64 = if hi0 > max_start { max_start } else { hi0 }
+        let best_start: u64 = if q_center > window / 2 { q_center - window / 2 } else { 0 }
+        let mut_best: u64 = if best_start > max_start { max_start } else { best_start }
+        let mut_best_score: i64 = -9_000_000_000_000i64
+        let cand: u64 = lo
+        while cand <= hi {
+            let sc: i64 = window_score(cand, window, regions.clone(), chosen.clone()) * 1000i64 - distance_penalty(cand, mut_best)
+            if sc > mut_best_score {
+                mut_best_score = sc
+                mut_best = cand
+            }
+            if cand + step > hi { break }
+            cand += step
+        }
+        for r in regions.clone() {
+            for shift in 0..=1 {
+                let rs: u64 = if shift == 0 { if r.start_ms > 300 { r.start_ms - 300 } else { 0 } } else if r.end_ms > window { r.end_ms - window + 300 } else { 0 }
+                if rs < lo || rs > hi { continue }
+                let sc: i64 = window_score(rs, window, regions.clone(), chosen.clone()) * 1000i64 - distance_penalty(rs, mut_best)
+                if sc > mut_best_score {
+                    mut_best_score = sc
+                    mut_best = rs
+                }
+            }
+        }
+        let w: SampleWindow = SampleWindow { id: k + 1, start_ms: mut_best, end_ms: mut_best + window }
+        chosen.push(w)
+        out.push(w)
+    }
+    out
+}
+
+priv fn distance_penalty(cand: u64, center_start: u64) -> i64 {
+    let d: u64 = if cand > center_start { cand - center_start } else { center_start - cand }
+    (d / 1000u64).to_i64()
+}
+
+priv fn window_score(start: u64, window: u64, regions: Vec<SpeechRegion>, chosen: Vec<SampleWindow>) -> i64 {
+    let end0: u64 = start + window
+    let score: u64 = 0
+    for r in regions {
+        score += overlap_ms(start, end0, r.start_ms, r.end_ms)
+    }
+    let overlap_chosen: u64 = 0
+    for c in chosen {
+        overlap_chosen += overlap_ms(start, end0, c.start_ms, c.end_ms)
+    }
+    let base: i64 = score.to_i64()
+    if overlap_chosen * 4 > window {
+        base - 5_000_000_000i64
+    } else {
+        base - (overlap_chosen / 10u64).to_i64()
+    }
+}
+
+pub fn extract_clip_wav(input: str, audio_stream_index: u64, start_ms: u64, end_ms: u64, wav_path: str) -> () needs { std.sys.Process } fails { AppError } {
+    let dur_ms: u64 = end_ms - start_ms
+    let map: str = "0:$audio_stream_index".clone()
+    let args: Vec<str> = [
+        "-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(),
+        "-ss".clone(), format_seconds_precise(start_ms),
+        "-t".clone(), format_seconds_precise(dur_ms),
+        "-i".clone(), input.clone(),
+        "-map".clone(), map.clone(),
+        "-vn".clone(), "-sn".clone(), "-dn".clone(),
+        "-ac".clone(), "1".clone(), "-ar".clone(), "16000".clone(),
+        "-c:a".clone(), "pcm_s16le".clone(), wav_path.clone(),
+    ]
+    let r: ToolResult = run_tool("ffmpeg", args)
+    if !r.ok { fail AppError { message: "clip audio extraction failed: ${std.text.trim(r.stderr)}" } }
+}
+
+/// Shifts analysis timestamps by `offset_ms`; speaker names get a per-clip suffix.
+pub fn shift_analysis(a: AudioAnalysis, offset_ms: u64, suffix: str) -> AudioAnalysis {
+    let speech: Vec<SpeechRegion> = Vec.new()
+    for s in a.speech { speech.push(SpeechRegion { start_ms: s.start_ms + offset_ms, end_ms: s.end_ms + offset_ms }) }
+    let turns: Vec<SpeakerTurn> = Vec.new()
+    for t in a.diarization.turns {
+        turns.push(SpeakerTurn { start_ms: t.start_ms + offset_ms, end_ms: t.end_ms + offset_ms, speaker: "${t.speaker}$suffix".clone(), confidence: t.confidence })
+    }
+    let tags: Vec<TagWindow> = Vec.new()
+    for w in a.tags {
+        let evs: Vec<AudioTagEvent> = Vec.new()
+        for e in w.events { evs.push(e.clone()) }
+        tags.push(TagWindow { start_ms: w.start_ms + offset_ms, end_ms: w.end_ms + offset_ms, events: evs })
+    }
+    AudioAnalysis {
+        duration_ms: a.duration_ms + offset_ms,
+        speech,
+        diarization: Diarization { num_speakers: a.diarization.num_speakers, turns },
+        tags,
+        warnings: a.warnings.clone(),
+    }
+}
+
+fn shift_cue(c: Cue, offset_ms: u64, suffix: str) -> Cue {
+    let nc: Cue = c.clone()
+    nc.start_ms = c.start_ms + offset_ms
+    nc.end_ms = c.end_ms + offset_ms
+    if c.speaker.len() > 0 { nc.speaker = "${c.speaker}$suffix".clone() }
+    nc
+}
+
+fn clip_analysis(wav: str, cfg: Config, out_path: str) -> AudioAnalysis needs { AudioIntel, std.sys.Fs } fails { AppError } {
+    let c: AudioAnalysis = analyze_audio(wav, cfg, true, out_path)?
+    save_analysis_cache(out_path, c.clone())?
+    c
+}
+
+fn clip_transcript(wav: str, cfg: Config, hint: str, out_path: str) -> Transcript needs { AudioIntel, std.sys.Fs } fails { AppError } {
+    let t: Transcript = transcribe_audio(wav, cfg, hint, out_path)?
+    save_transcript_cache(out_path, t.clone())?
+    t
+}
+
+priv fn format_sig_hint(cfg: Config) -> str {
+    let f: str = match cfg.from { .Some(x) => x.clone(), .None => "auto".clone() }
+    "$f|${cfg.samples}|${cfg.sample_seconds}"
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10 { "0${v}".clone() } else { "$v".clone() }
+}
+
+// ---------- report ----------
+
+pub fn render_source_report(cfg: Config, info: MediaInfo, windows: Vec<SampleWindow>, raw_cues: Vec<Cue>, refined_cues: Vec<Cue>,
+                            glossary_json: str, source_lang: str, fallback_chunks: u64, refine_skipped: bool) -> str {
+    let h: str = std.text.with_capacity(65536)
+    h.push("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SubtitleMe generate preview — ${html_escape(file_name(cfg.input.clone()))}</title><style>body{font-family:system-ui,Segoe UI,Roboto,sans-serif;background:#11141a;color:#e8eaf0;margin:2rem auto;max-width:1100px;padding:0 1.2rem;line-height:1.45}h1,h2,h3{font-weight:650;line-height:1.2}h2{border-top:1px solid #2c3340;padding-top:1.4rem;margin-top:2.4rem}.muted{color:#98a2b3}.card{background:#181c24;border:1px solid #2c3340;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}video{width:100%;max-height:540px;background:#000;border-radius:8px;display:block}table{border-collapse:collapse;width:100%;font-size:.94rem}th,td{text-align:left;vertical-align:top;padding:.5rem .6rem;border-bottom:1px solid #2c3340}th{color:#a9b4c8;font-weight:600}pre{white-space:pre-wrap;word-break:break-word;background:#0d1015;border:1px solid #2c3340;border-radius:8px;padding:1rem;font-size:.85rem;max-height:430px;overflow:auto}.raw{color:#aeb7c7}.final{color:#ffffff}.time{white-space:nowrap;color:#9fb0c9;font-variant-numeric:tabular-nums}.drop{color:#ffb4a8}.warn{color:#ffd28a}</style></head><body>")
+    h.push("<h1>SubtitleMe generate preview</h1>")
+    h.push("<p class=\"muted\">Input: <b>${html_escape(file_name(cfg.input.clone()))}</b> · ${format_mmss(info.duration_ms)} · source language: <b>${html_escape(lang_display(source_lang.clone()))}</b> · audio -> original-language subtitles only (no translation, no mux).</p>")
+    h.push("<p class=\"muted\">Preview from ${windows.len()} sampled windows. The full `generate` run processes the whole film and writes one SRT. Source files are untouched.</p>")
+    if refine_skipped {
+        h.push("<p class=\"warn\">Source proofreading was skipped (--no-refine): subtitles below are raw filtered ASR text.</p>")
+    } else if fallback_chunks > 0 {
+        h.push("<p class=\"warn\">${fallback_chunks} proofreading chunk(s) failed validation and fell back to original ASR text for those cues.</p>")
+    }
+
+    for w in windows.clone() {
+        let num: str = pad2(w.id)
+        h.push("<div class=\"card\"><h2 style=\"border:0;padding:0;margin:0 0 .6rem\">Sample ${w.id} <span class=\"muted\" style=\"font-weight:400;font-size:.95rem\">${format_mmss(w.start_ms)} – ${format_mmss(w.end_ms)}</span></h2>")
+        h.push("<video controls preload=\"metadata\" src=\"sample-$num.mp4\"></video>")
+        let rows: u64 = 0
+        h.push("<table><thead><tr><th>Time</th><th>Raw ASR (filtered)</th><th>Final subtitle (refined)</th></tr></thead><tbody>")
+        for rc in raw_cues.clone() {
+            if !rc.keep { continue }
+            if overlap_ms(rc.start_ms, rc.end_ms, w.start_ms, w.end_ms) == 0 { continue }
+            rows += 1
+            let ft: str = lookup_cue_text(refined_cues.clone(), rc.id, rc.source.clone())
+            let st: u64 = if rc.start_ms > w.start_ms { rc.start_ms } else { w.start_ms }
+            h.push("<tr><td class=\"time\">${format_mmss(st)}</td><td class=\"raw\">${html_escape(rc.source.clone())}</td><td class=\"final\">${html_escape(ft)}</td></tr>")
+        }
+        h.push("</tbody></table>")
+        if rows == 0 { h.push("<p class=\"muted\">No dialogue cues in this window.</p>") }
+        h.push("</div>")
+    }
+
+    h.push("<h2>Dropped lines (not spoken dialogue)</h2>")
+    let dropped_n: u64 = 0
+    h.push("<table><thead><tr><th>Time</th><th>Source</th><th>Reason</th></tr></thead><tbody>")
+    for c in refined_cues.clone() {
+        if c.keep { continue }
+        dropped_n += 1
+        h.push("<tr class=\"drop\"><td class=\"time\">${format_mmss(c.start_ms)}</td><td>${html_escape(c.source.clone())}</td><td>${html_escape(c.kind.clone())}: ${html_escape(c.reason.clone())}</td></tr>")
+    }
+    h.push("</tbody></table>")
+    if dropped_n == 0 { h.push("<p class=\"muted\">Nothing was dropped in the sampled windows.</p>") }
+
+    h.push("<h2>QA flags</h2>")
+    let cols: u64 = effective_columns(source_lang.clone(), cfg.max_columns)
+    let flags: u64 = 0
+    for c in refined_cues.clone() {
+        if !c.keep { continue }
+        if c.source.len() == 0 {
+            flags += 1
+            h.push("<p class=\"drop\">Empty refined subtitle for cue ${c.id}</p>")
+        } else if display_width(c.source.clone()) > cols * 2 {
+            flags += 1
+            h.push("<p>Long refined line (${display_width(c.source.clone())} cols; aim ≤ ${cols * 2}): <b>${html_escape(c.source.clone())}</b></p>")
+        }
+    }
+    if flags == 0 { h.push("<p class=\"muted\">No deterministic QA flags in the sampled cues.</p>") }
+
+    if refine_skipped {
+        h.push("<h2>Source glossary</h2><p class=\"muted\">Skipped with --no-refine.</p>")
+    } else {
+        h.push("<h2>Source glossary <span class=\"muted\" style=\"font-weight:400;font-size:.9rem\">(sample-scoped, used for proofreading)</span></h2><pre>${html_escape(glossary_json)}</pre>")
+    }
+    h.push("<p class=\"muted\">Generated by SubtitleMe $VERSION · LLM model: ${html_escape(cfg.llm_model.clone())}</p></body></html>")
+    h
+}
+
+priv fn lookup_cue_text(cues: Vec<Cue>, id: u64, fallback: str) -> str {
+    for c in cues {
+        if c.id == id { return c.source.clone() }
+    }
+    fallback.clone()
+}
+
+// ---------- preview pipeline ----------
+
+pub fn run_generate_preview(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let info: MediaInfo = probe_media(cfg.input.clone())?
+    if info.audio.len() == 0 { fail AppError { message: "input has no audio stream; generate needs audio" } }
+    let audio_stream: StreamInfo = select_audio(cfg.clone(), info.clone())?
+    let work: str = generate_work_dir(cfg.clone())
+    let preview: str = join_path(work.clone(), "preview")
+    let preview_tmp: str = ".subtitleme-preview".clone()
+    ensure_dir(work)?
+    ensure_dir(preview)?
+    ensure_dir(preview_tmp)?
+    log(cfg.clone(), "generate preview: ${file_name(cfg.input.clone())} (${format_mmss(info.duration_ms)}) -> original-language source preview")
+    log(cfg.clone(), "extracting audio / detecting speech regions for sample selection...")
+    // Audio/VAD cache key: changing input/audio stream/models invalidates audio.wav + vad.json + preview.
+    let audio_key: str = hash_text("preview-audio-v1|${cfg.input}|${info.duration_ms}|${audio_stream.index}|${audio_stream.codec}|${cfg.whisper_model}|${cfg.vad_model}|${format_sig_hint(cfg.clone())}")
+    let audio_key_path: str = join_path(work.clone(), "vad.key")
+    if path_exists(audio_key_path.clone()) {
+        let old_ak: str = std.text.trim(read_text_or(audio_key_path.clone(), "")).clone()
+        if old_ak != audio_key {
+            remove_quiet(join_path(work.clone(), "audio.wav"))
+            remove_quiet(join_path(work.clone(), "vad.json"))
+            remove_dir_quiet(preview.clone())
+            ensure_dir(preview.clone())?
+        }
+    }
+    write_text_atomic(audio_key_path, audio_key)?
+    if cfg.refresh_refine {
+        remove_quiet(join_path(preview.clone(), "glossary.json"))
+        remove_dir_quiet(join_path(preview.clone(), "refine"))
+    }
+    let wav: str = join_path(work.clone(), "audio.wav")
+    if !path_exists(wav.clone()) {
+        extract_audio_wav(cfg.input.clone(), audio_stream.clone(), wav.clone())?
+    }
+    let vad_path: str = join_path(work.clone(), "vad.json")
+    let vad: AudioAnalysis = match load_analysis_cache(vad_path.clone()) {
+        .Some(a) => a,
+        .None => {
+            let a: AudioAnalysis = analyze_audio(wav.clone(), cfg.clone(), false, vad_path.clone())?
+            save_analysis_cache(vad_path, a.clone())?
+            a
+        },
+    }
+    let windows: Vec<SampleWindow> = select_windows(cfg.clone(), info.duration_ms, vad.speech.clone())
+    if windows.len() == 0 { fail AppError { message: "no speech regions found for preview" } }
+
+    let hint: str = match cfg.from { .Some(x) => x.clone(), .None => "".clone() }
+    let mut_sig_src: str = "preview-v2|${cfg.input}|${cfg.sample_seconds}|${cfg.from ?? "auto"}|${audio_stream.index}|${cfg.whisper_model}|${cfg.seg_model}|${cfg.emb_model}|${cfg.tag_model}|${cfg.llm_model}|${cfg.llm_temperature}|${cfg.no_refine}|${REFINE_PROMPT_VERSION}|${CONTEXT_PROMPT_VERSION}".clone()
+    for w in windows.clone() { mut_sig_src.push("|${w.start_ms}-${w.end_ms}") }
+    let sig: str = hash_text(mut_sig_src)
+    let sig_path: str = join_path(preview.clone(), "windows.sig")
+    if path_exists(sig_path.clone()) {
+        let old_sig: str = std.text.trim(read_text_or(sig_path.clone(), "")).clone()
+        if old_sig != sig {
+            log(cfg.clone(), "sample windows or preview settings changed; resetting preview cache")
+            remove_dir_quiet(preview.clone())
+            ensure_dir(preview.clone())?
+        }
+    }
+    write_text_atomic(sig_path, sig)?
+
+    let st: PreviewState = prepare_preview_state(cfg.clone(), preview.clone(), windows.clone(), hint.clone(), audio_stream.clone())?
+
+    // Render burned-in source-language clips and the report.
+    for w in windows.clone() {
+        let num: str = pad2(w.id)
+        let srt_text: str = render_clip_srt(st.refined_cues.clone(), st.detected.clone(), w.start_ms, w.end_ms, cfg.max_columns)
+        let has_cues: bool = std.text.trim(srt_text).len() > 0
+        let safe_srt: str = join_path(preview_tmp.clone(), "clip$num.srt")
+        if has_cues { write_text_atomic(safe_srt.clone(), srt_text)? }
+        let font: str = if st.detected.starts_with("zh") || st.detected == "ja" || st.detected == "ko" { "Noto Sans CJK SC" } else { "DejaVu Sans" }
+        let vf: str = if has_cues {
+            "scale=-2:720,subtitles=.subtitleme-preview/clip$num.srt:force_style='FontName=$font,FontSize=20,Outline=1.2,Shadow=0,MarginV=22'"
+        } else {
+            log(cfg.clone(), "sample ${w.id}: no dialogue cues in window; rendering clip without subtitles")
+            "scale=-2:720".clone()
+        }
+        let out_clip: str = join_path(preview.clone(), "sample-$num.mp4")
+        let dur_ms: u64 = w.end_ms - w.start_ms
+        let args: Vec<str> = [
+            "-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(),
+            "-ss".clone(), format_seconds_precise(w.start_ms),
+            "-t".clone(), format_seconds_precise(dur_ms),
+            "-i".clone(), cfg.input.clone(),
+            "-vf".clone(), vf,
+            "-c:v".clone(), "libx264".clone(), "-preset".clone(), "veryfast".clone(), "-crf".clone(), "24".clone(), "-pix_fmt".clone(), "yuv420p".clone(),
+            "-c:a".clone(), "aac".clone(), "-b:a".clone(), "160k".clone(),
+            "-movflags".clone(), "+faststart".clone(), "-shortest".clone(), out_clip.clone(),
+        ]
+        log(cfg.clone(), "rendering burned-in source-language sample ${w.id}...")
+        let r: ToolResult = run_tool("ffmpeg", args)
+        remove_quiet(safe_srt)
+        if !r.ok { fail AppError { message: "sample clip rendering failed: ${std.text.trim(r.stderr)}" } }
+    }
+    let report: str = render_source_report(cfg.clone(), info.clone(), windows.clone(), st.raw_cues.clone(), st.refined_cues.clone(), st.glossary_json.clone(), st.detected.clone(), st.fallbacks, cfg.no_refine)
+    let report_path: str = join_path(preview.clone(), "report.html")
+    write_text_atomic(report_path.clone(), report)?
+    let srt_all: str = render_srt(st.refined_cues.clone(), st.detected.clone(), cfg.max_columns)
+    write_text_atomic(join_path(preview.clone(), "samples.srt"), srt_all)?
+    log(cfg.clone(), "preview complete: no SRT output written, no MKV produced; source untouched")
+    log(cfg.clone(), "report: $report_path")
+    log(cfg.clone(), "clips: $preview/sample-*.mp4")
+}
+
+struct PreviewState {
+    raw_cues: Vec<Cue>,
+    refined_cues: Vec<Cue>,
+    detected: str,
+    glossary_json: str,
+    fallbacks: u64,
+}
+
+fn prepare_preview_state(cfg: Config, preview: str, windows: Vec<SampleWindow>, hint: str, audio_stream: StreamInfo) -> PreviewState needs { AudioIntel, LlmBackend, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let raw_path: str = join_path(preview.clone(), "raw.json")
+    let final_path: str = join_path(preview.clone(), "final.json")
+    let lang_path: str = join_path(preview.clone(), "language.txt")
+    if path_exists(raw_path.clone()) && path_exists(lang_path.clone()) && !cfg.refresh_refine {
+        let raw_cues: Vec<Cue> = load_cues(raw_path.clone()) ?? fail AppError { message: "preview raw cue cache is unreadable; delete $preview and retry" }
+        let detected: str = std.text.trim(read_text_or(lang_path.clone(), "und")).clone()
+        let have_final: bool = path_exists(final_path.clone()) && (cfg.no_refine || path_exists(join_path(preview.clone(), "glossary.json")))
+        if have_final {
+            let refined_cues: Vec<Cue> = load_cues(final_path.clone()) ?? raw_cues.clone()
+            let glossary_json: str = if cfg.no_refine { "{}".clone() } else { read_text_or(join_path(preview.clone(), "glossary.json"), "{}") }
+            log(cfg.clone(), "reusing cached preview transcripts and refined cues")
+            return PreviewState { raw_cues, refined_cues, detected, glossary_json, fallbacks: 0 }
+        }
+        let r: PreviewRefine = refine_preview(cfg.clone(), raw_cues.clone(), detected.clone(), preview.clone())?
+        save_cues(final_path.clone(), r.cues.clone())?
+        return PreviewState { raw_cues, refined_cues: r.cues, detected, glossary_json: r.glossary, fallbacks: r.fallbacks }
+    }
+
+    let all_cues: Vec<Cue> = Vec.new()
+    let mut_detected: str = if hint.len() > 0 { hint.clone() } else { "und".clone() }
+    for w in windows.clone() {
+        let num: str = pad2(w.id)
+        let suffix: str = "_s${w.id}".clone()
+        log(cfg.clone(), "sample ${w.id}/${windows.len()}: ${format_mmss(w.start_ms)}–${format_mmss(w.end_ms)}")
+        let wav_path: str = join_path(preview.clone(), "clip$num.wav")
+        let tr_path: str = join_path(preview.clone(), "clip$num.transcript.json")
+        let ana_path: str = join_path(preview.clone(), "clip$num.analysis.json")
+        let cached_tr: Option<Transcript> = load_transcript_cache(tr_path.clone())
+        let cached_ana: Option<AudioAnalysis> = load_analysis_cache(ana_path.clone())
+        let need_tr: bool = cached_tr.is_none()
+        let need_ana: bool = cached_ana.is_none()
+        if (need_tr || need_ana) && !path_exists(wav_path.clone()) {
+            extract_clip_wav(cfg.input.clone(), audio_stream.index, w.start_ms, w.end_ms, wav_path.clone())?
+        }
+        let tr: Transcript = match cached_tr {
+            .Some(t) => t,
+            .None => {
+                let t: Transcript = transcribe_audio(wav_path.clone(), cfg.clone(), hint.clone(), tr_path.clone())?
+                save_transcript_cache(tr_path, t.clone())?
+                t
+            },
+        }
+        if mut_detected == "und" && tr.language.len() > 0 && tr.language != "und" { mut_detected = tr.language.clone() }
+        let analysis_rel: AudioAnalysis = match cached_ana {
+            .Some(a) => a,
+            .None => clip_analysis(wav_path.clone(), cfg.clone(), ana_path)?,
+        }
+        let raw_rel: Vec<Cue> = build_cues_from_transcript(tr.clone(), analysis_rel.clone())
+        let filtered_rel: Vec<Cue> = prefilter_transcript_cues(raw_rel, analysis_rel)
+        for c in filtered_rel {
+            all_cues.push(shift_cue(c, w.start_ms, suffix.clone()))
+        }
+        remove_quiet(wav_path)
+    }
+    let cues: Vec<Cue> = Vec.new()
+    let next_id: u64 = 1
+    for c in all_cues { let nc: Cue = c.clone(); nc.id = next_id; cues.push(nc); next_id += 1 }
+    let mut_final_detected: str = mut_detected.clone()
+    if mut_final_detected == "und" && hint.len() > 0 { mut_final_detected = hint.clone() }
+    log(cfg.clone(), "filtering preview dialogue to spoken dialogue only...")
+    let raw_cues: Vec<Cue> = classify_voice_only(cues, mut_final_detected.clone(), cfg.clone())?
+    save_cues(raw_path.clone(), raw_cues.clone())?
+    write_text_atomic(lang_path, mut_final_detected.clone())?
+    let r: PreviewRefine = refine_preview(cfg.clone(), raw_cues.clone(), mut_final_detected.clone(), preview.clone())?
+    save_cues(final_path.clone(), r.cues.clone())?
+    PreviewState { raw_cues, refined_cues: r.cues, detected: mut_final_detected, glossary_json: r.glossary, fallbacks: r.fallbacks }
+}
+
+struct PreviewRefine {
+    cues: Vec<Cue>,
+    glossary: str,
+    fallbacks: u64,
+}
+
+fn refine_preview(cfg: Config, raw_cues: Vec<Cue>, detected: str, preview: str) -> PreviewRefine needs { LlmBackend, std.sys.Fs } fails { AppError } {
+    if cfg.no_refine {
+        return PreviewRefine { cues: raw_cues.clone(), glossary: "{}".clone(), fallbacks: 0 }
+    }
+    let glossary_path: str = join_path(preview.clone(), "glossary.json")
+    let glossary: str = match read_text_opt(glossary_path.clone()) {
+        .Some(t) => if std.text.trim(t).len() > 0 { t } else { preview_glossary(raw_cues.clone(), detected.clone(), cfg.clone(), glossary_path)? },
+        .None => preview_glossary(raw_cues.clone(), detected.clone(), cfg.clone(), glossary_path)?,
+    }
+    let rr: RefineResult = refine_source_cues(raw_cues, glossary.clone(), detected, cfg, join_path(preview, "refine"))?
+    PreviewRefine { cues: rr.cues, glossary, fallbacks: rr.fallback_chunks }
+}
+
+fn preview_glossary(raw_cues: Vec<Cue>, detected: str, cfg: Config, path: str) -> str needs { LlmBackend, std.sys.Fs } fails { AppError } {
+    let js: str = generate_context(raw_cues, detected, cfg)?
+    write_text_atomic(path, js.clone())?
+    js
+}

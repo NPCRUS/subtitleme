@@ -1,0 +1,40 @@
+namespace subtitleme
+
+test "srt time formatting and parsing" {
+    assert format_srt_time(3723004) == "01:02:03,004"
+    assert parse_single_time("01:02:03,004") == .Some(3723004)
+    assert parse_srt_times("00:00:01,000 --> 00:00:02,500") == .Some((1000, 2500))
+}
+
+test "parse and render srt roundtrip" {
+    let raw = "1\n00:00:01,000 --> 00:00:03,000\nHello <i>world</i>\n\n2\n00:00:04,000 --> 00:00:06,500\n- First\n- Second\n\n"
+    let cues = parse_srt(raw)
+    assert cues.len() == 2
+    assert cues[0].source == "Hello world"
+    assert cues[1].source == "- First\n- Second"
+    let rendered = render_srt(cues, "en".clone(), 0u64)
+    assert rendered.contains("00:00:01,000 --> 00:00:03,000")
+    assert rendered.contains("Hello world")
+}
+
+test "cjk wrapping uses display columns" {
+    let wrapped = wrap_text("这是一个很长的中文字幕句子需要被正确换行显示出来", 16, 2)
+    let lines = wrapped.split("\n")
+    assert lines.len() <= 2
+    assert wrapped.contains("这是一个很长的")
+}
+
+test "language aliases" {
+    assert parse_iso_lang("cn") == "zh-Hans"
+    assert parse_iso_lang("RU") == "ru"
+    assert lang_iso639_2("zh-Hant") == "zho"
+}
+
+test "dash-led multi-speaker cues keep one line per speaker" {
+    let txt = "- 不。你已经有过机会了。\n- 而且你骗了我。"
+    let wrapped = wrap_text(txt, 22, 2)
+    let lines = wrapped.split("\n")
+    assert lines.len() == 2
+    assert lines[0].starts_with("- ")
+    assert lines[1].starts_with("- ")
+}

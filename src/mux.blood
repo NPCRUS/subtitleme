@@ -1,0 +1,137 @@
+namespace subtitleme
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if path_exists(path) {
+        try { std.sys.Fs.remove(path)? } catch { _ => () }
+    }
+}
+
+pub fn rename_file(from: str, to: str) -> () needs { std.sys.Fs } fails { AppError } {
+    try { std.sys.Fs.rename(from, to)? } catch {
+        e => fail AppError { message: "cannot rename $from to $to: $e" },
+    }
+}
+
+/// Muxes the SRT into a temp MKV copy, verifies stream inventory and subtitle content,
+/// then atomically publishes to out_path. Original streams/chapters/attachments are preserved.
+pub fn mux_and_verify(input: str, input_total_streams: u64, srt_path: str, out_path: str,
+                      target_lang: str, track_title: str, default_track: bool) -> () needs { std.sys.Fs, std.sys.Process } fails { AppError } {
+    let out_dir: str = parent_dir(out_path)
+    ensure_dir(out_dir)?
+    let tmp: str = "$out_path.subtitleme.tmp.mkv".clone()
+    remove_quiet(tmp)
+    let iso: str = lang_iso639_2(target_lang)
+    let expected_canon: str = parse_iso_lang(iso)
+    let title: str = if track_title.len() > 0 { track_title } else { "SubtitleMe ${lang_display(target_lang)}".clone() }
+    let args: Vec<str> = Vec.new()
+    args.push("-o".clone())
+    args.push(tmp.clone())
+    args.push(input.clone())
+    args.push("--language".clone())
+    args.push("0:$iso".clone())
+    args.push("--track-name".clone())
+    args.push("0:$title".clone())
+    args.push("--default-track-flag".clone())
+    if default_track { args.push("0:yes".clone()) } else { args.push("0:no".clone()) }
+    args.push(srt_path.clone())
+    let r: ToolResult = run_tool("mkvmerge", args)
+    if !r.ok {
+        remove_quiet(tmp)
+        fail AppError { message: "mkvmerge failed: ${std.text.trim(r.stderr)}\n${std.text.trim(r.stdout)}" }
+    }
+    try {
+        verify_mux(input_total_streams, tmp, srt_path, expected_canon, title)?
+    } catch {
+        e => {
+            remove_quiet(tmp)
+            fail e
+        },
+    }
+    rename_file(tmp, out_path)?
+}
+
+/// Checks stream count, new subtitle track metadata, and round-tripped cue text.
+pub fn verify_mux(input_total_streams: u64, mkv_path: str, expected_srt_path: str, target_lang: str, title: str) needs { std.sys.Fs, std.sys.Process } fails { AppError } {
+    let info: MediaInfo = probe_media(mkv_path)?
+    if info.total_streams != input_total_streams + 1 {
+        fail AppError { message: "mux verification failed: expected ${input_total_streams + 1} streams, found ${info.total_streams}" }
+    }
+    let new_stream: StreamInfo = find_new_subtitle(info)
+    if new_stream.index == 0u64 {
+        fail AppError { message: "mux verification failed: new subtitle track not found" }
+    }
+    if new_stream.language.len() > 0 && new_stream.language != target_lang {
+        fail AppError { message: "mux verification failed: new subtitle track language is ${new_stream.language}, expected $target_lang" }
+    }
+    if !is_text_subtitle(new_stream.codec) {
+        fail AppError { message: "mux verification failed: new subtitle codec is ${new_stream.codec}" }
+    }
+    // Extract the new track and compare cue count/text with the SRT that was muxed.
+    let verify_srt: str = "$mkv_path.verify.srt".clone()
+    let args: Vec<str> = ["-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(), "-i".clone(), mkv_path.clone(), "-map".clone(), "0:${new_stream.index}".clone(), "-c:s".clone(), "srt".clone(), verify_srt.clone()]
+    let r: ToolResult = run_tool("ffmpeg", args)
+    if !r.ok {
+        remove_quiet(verify_srt)
+        fail AppError { message: "mux verification failed: cannot extract new subtitle track: ${std.text.trim(r.stderr)}" }
+    }
+    try {
+        let expected: Vec<Cue> = parse_srt(read_text_req(expected_srt_path)?)
+        let actual: Vec<Cue> = parse_srt(read_text_req(verify_srt)?)
+        let same: bool = expected.len() == actual.len() && actual.len() > 0
+        if !same {
+            fail AppError { message: "mux verification failed: cue count differs (expected ${expected.len()}, got ${actual.len()})" }
+        }
+        for i in 0..expected.len() {
+            let a: str = collapse_spaces(expected[i].source)
+            let b: str = collapse_spaces(actual[i].source)
+            if a != b {
+                fail AppError { message: "mux verification failed: subtitle text differs at cue ${i + 1}" }
+            }
+        }
+    } catch {
+        e => {
+            remove_quiet(verify_srt)
+            fail e
+        },
+    }
+    remove_quiet(verify_srt)
+}
+
+priv fn find_new_subtitle(info: MediaInfo) -> StreamInfo {
+    // The newly appended track is the highest-index subtitle stream in the file.
+    let best: StreamInfo = StreamInfo { index: 0u64, codec_type: "".clone(), codec: "".clone(), language: "".clone(), title: "".clone(), is_default: false, forced: false, channels: 0 }
+    for s in info.subtitles {
+        if s.index > best.index {
+            best = s.clone()
+        }
+    }
+    best
+}
+
+/// Step C: delivery only. Adds an existing SRT file to an MKV copy and verifies it.
+pub fn run_mux(cfg: Config) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let video: str = cfg.input.clone()
+    let srt_path: str = cfg.input2.clone()
+    if !path_exists(video.clone()) { fail AppError { message: "video not found: $video" } }
+    if !path_exists(srt_path.clone()) { fail AppError { message: "subtitle file not found: $srt_path" } }
+    let srt_text: str = read_text_req(srt_path.clone())?
+    let cues: Vec<Cue> = parse_srt(srt_text)
+    if cues.len() == 0 { fail AppError { message: "subtitle file has no SRT cues: $srt_path" } }
+    let info: MediaInfo = probe_media(video.clone())?
+    let out_path: str = mux_output_mkv(cfg.clone())
+    if !cfg.in_place && path_exists(out_path.clone()) && !cfg.overwrite {
+        fail AppError { message: "output already exists: $out_path (use --overwrite or choose --output)" }
+    }
+    let title: str = match cfg.track_title { .Some(t) => t.clone(), .None => "SubtitleMe ${lang_display(cfg.language.clone())}".clone() }
+    std.sys.Stdio.eprintln("mux: ${file_name(video.clone())} + ${file_name(srt_path.clone())} (${cues.len()} cues, language ${cfg.language.clone()})")
+    mux_and_verify(video, info.total_streams, srt_path, out_path.clone(), cfg.language.clone(), title, cfg.default_track)?
+    if cfg.in_place {
+        std.sys.Stdio.eprintln("source replaced atomically: $out_path")
+    } else {
+        std.sys.Stdio.eprintln("wrote $out_path (source untouched)")
+    }
+}

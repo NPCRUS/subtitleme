@@ -1,0 +1,22 @@
+# local toolchains, build trees and downloaded native libraries/models
+.toolchain/
+.bootstrap/
+.tmp/
+vendor/
+models/
+bin/
+*.o
+*.a
+*.so
+__pycache__/
+# media and generated subtitle outputs
+*.mkv
+*.srt
+*.ass
+*.mp4
+*.srt.verify.srt
+.subtitleme/
+.subtitleme-preview/
+
+# local secrets (never commit)
+.env

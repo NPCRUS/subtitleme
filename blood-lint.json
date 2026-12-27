@@ -1,0 +1,14 @@
+{
+  "allow": [
+    "needless_clone",
+    "silent_catch",
+    "empty_catch_swallow",
+    "clone_in_loop",
+    "swappable_str_params",
+    "clone_then_clear",
+    "redundant_self_copy",
+    "banned_knob_name"
+  ],
+  "lexicon": true,
+  "cache_keys": true
+}

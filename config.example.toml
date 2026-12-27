@@ -1,0 +1,47 @@
+# SubtitleMe configuration.
+# Copy to ./subtitleme.toml (or pass --config FILE). CLI flags override file values.
+#
+# Commands (independent):
+#   subtitleme generate  <video.mkv> --from <lang>    audio -> refined original-language SRT
+#   subtitleme translate <subs.srt|ass|vtt|mkv> --to <lang>   existing subtitles -> target SRT
+#   subtitleme mux       <video.mkv> <subtitle.srt> --lang <lang>   SRT -> verified MKV copy
+#
+# Secrets are never stored here: the API key comes from the env var named by api_key_env
+# (or from ./.env loaded by the ./subtitleme launcher when DEEPSEEK_API_KEY is not already set).
+
+[audio]
+# Used only by `generate`. AudioIntel implementation: native (whisper.cpp Vulkan + sherpa-onnx FFI).
+provider = "native"
+whisper_model = "models/whisper/ggml-large-v3-q5_0.bin"
+vad_model = "models/vad/silero_vad.onnx"
+segmentation_model = "models/diarization/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
+embedding_model = "models/diarization/embedding.onnx"
+tag_model = "models/tagging/sherpa-onnx-ced-mini-audio-tagging-2024-04-19/model.onnx"
+tag_labels = "models/tagging/sherpa-onnx-ced-mini-audio-tagging-2024-04-19/class_labels_indices.csv"
+num_threads = 8
+use_gpu = true
+# 0 = let diarization decide how many speakers there are (noisy results are collapsed to UNKNOWN).
+num_speakers = 0
+# Optional domain hint for Whisper (names, setting). Empty by default.
+initial_prompt = ""
+
+[llm]
+# Used by generate (dialogue classifier, source glossary, source proofreading) and
+# translate (context, target brief, chunk translation). Mux needs no LLM.
+# OpenAI-compatible over Blood pkg/http; DeepSeek preset:
+base_url = "https://api.deepseek.com"
+# Lowest-cost DeepSeek chat model (non-reasoning). deepseek-reasoner also works but costs more.
+model = "deepseek-chat"
+api_key_env = "DEEPSEEK_API_KEY"
+json_mode = true
+temperature = 0.2
+max_tokens = 8192
+timeout_seconds = 180
+max_retries = 4
+# Source characters per translation/refinement chunk. Larger chunks mean fewer calls.
+max_chunk_chars = 6500
+
+[subtitle]
+# 0 = automatic width: 42 columns for Latin/Cyrillic, 22 columns for CJK.
+max_columns = 0
+# Ordinary cues wrap to at most 2 lines; dash-led multi-speaker cues keep one line per speaker.

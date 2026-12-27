@@ -1,0 +1,302 @@
+namespace subtitleme
+
+pub const REFINE_PROMPT_VERSION: str = "refine-v1"
+
+@derive(std.Json)
+pub struct RefinedItem {
+    pub id: u64,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct RefinementDoc {
+    pub refined: Vec<RefinedItem>,
+}
+
+@derive(std.Json)
+struct RefineInput {
+    id: u64,
+    text: str,
+}
+
+pub struct RefineResult {
+    pub cues: Vec<Cue>,
+    pub fallback_chunks: u64,
+    pub refined_chunks: u64,
+}
+
+struct RefineOutcome {
+    items: Vec<RefinedItem>,
+    fallbacks: u64,
+}
+
+pub fn refine_system_prompt(source_lang: str) -> str {
+    let lang: str = if source_lang.len() == 0 || source_lang == "und" { "the source language".clone() } else { lang_display(source_lang) }
+    let p: str = std.text.with_capacity(2048)
+    p.push("You are an expert ")
+    p.push(lang)
+    p.push(" subtitle proofreader. You receive a source-language glossary JSON, neighbouring cues for context only, and a JSON array of cues to proofread: [{\"id\":<cue id>,\"text\":\"<ASR text>\"}].\n\nReturn ONE JSON object and nothing else: {\"refined\":[{\"id\":<cue id>,\"text\":\"<corrected source text>\"}]}\n\nRules:\n- Fix ONLY clear speech-recognition errors: misheard words, homophones, wrong proper names (use the glossary spelling), punctuation, capitalization, agreement/grammar, and obviously dropped or duplicated particles. If a cue is already correct, return it unchanged.\n- Use the glossary and neighbouring cues for names, terms and consistency. Restore natural spoken ")
+    p.push(lang)
+    p.push(" while keeping the original meaning, register, politeness, humor, character voice and dash-led dialogue structure.\n- Do NOT translate, summarize, censor, simplify, or add commentary/speaker names. Do NOT merge, split, reorder, omit or add cues. Do not change timings. Return every requested id exactly once.\n- Return `text` on one line unless the source cue has dash-led dialogue lines; in that case keep the same dash-led line structure. Output valid JSON only.\n")
+    p
+}
+
+fn refine_user_prompt(chunk: Vec<Cue>, before: Vec<Cue>, after: Vec<Cue>, glossary_json: str, source_lang: str) -> str {
+    let u: str = std.text.with_capacity(chunk.len() * 140 + glossary_json.len + 2048)
+    u.push("Source language: ")
+    if source_lang.len() == 0 || source_lang == "und" { u.push("auto-detect from the subtitle text") } else { u.push(lang_display(source_lang)); u.push(" ($source_lang)") }
+    u.push("\n\nSource glossary JSON:\n")
+    u.push(glossary_json)
+    if before.len() > 0 {
+        u.push("\n\nPrevious cues (context only; do NOT proofread or return them):\n")
+        for c in before {
+            u.push("[")
+            std.text.push_u64(mut u, c.id)
+            u.push("] ")
+            u.push(c.source)
+            u.push("\n")
+        }
+    }
+    if after.len() > 0 {
+        u.push("\nNext cues (context only; do NOT proofread or return them):\n")
+        for c in after {
+            u.push("[")
+            std.text.push_u64(mut u, c.id)
+            u.push("] ")
+            u.push(c.source)
+            u.push("\n")
+        }
+    }
+    let inputs: Vec<RefineInput> = Vec.new()
+    for c in chunk {
+        inputs.push(RefineInput { id: c.id, text: c.source.clone() })
+    }
+    let js: str = std.json.encode<Vec<RefineInput>>(inputs)
+    u.push("\nProofread these cues (JSON array of {id, text}):\n")
+    u.push(js)
+    u.push("\n")
+    u
+}
+
+pub struct ParsedRefinements {
+    pub ok: bool,
+    pub items: Vec<RefinedItem>,
+    pub error: str,
+}
+
+pub fn parse_refinement_reply(raw: str) -> ParsedRefinements {
+    let js: str = match extract_json_block(raw) {
+        .Some(v) => v,
+        .None => return ParsedRefinements { ok: false, items: Vec.new(), error: "reply contained no JSON object".clone() },
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(js)
+    let arr_opt: Option<std.json.Cursor> = try { c.get_field("refined")? } catch { _ => .None }
+    let arr: std.json.Cursor = match arr_opt {
+        .Some(a) => a,
+        .None => return ParsedRefinements { ok: false, items: Vec.new(), error: "missing 'refined' array".clone() },
+    }
+    let items: Vec<RefinedItem> = Vec.new()
+    let running: bool = true
+    while running {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(el) => {
+                let id_opt: Option<u64> = try { el.opt_u64("id")? } catch { _ => .None }
+                let text_opt: Option<str> = try { el.opt_str("text")? } catch { _ => .None }
+                match (id_opt, text_opt) {
+                    (.Some(id), .Some(text)) => items.push(RefinedItem { id, text }),
+                    _ => return ParsedRefinements { ok: false, items: Vec.new(), error: "a refined item lacks numeric id or string text".clone() },
+                }
+            },
+            .None => running = false,
+        }
+    }
+    ParsedRefinements { ok: true, items, error: "".clone() }
+}
+
+pub fn validate_refinement_items(chunk: Vec<Cue>, parsed: ParsedRefinements) -> str {
+    if !parsed.ok { return parsed.error.clone() }
+    if parsed.items.len() != chunk.len() {
+        return "expected ${chunk.len()} refined cues, got ${parsed.items.len()}"
+    }
+    for c in chunk {
+        let found: bool = false
+        let nonempty: bool = false
+        for it in parsed.items {
+            if it.id == c.id {
+                found = true
+                if std.text.trim(it.text).len() > 0 { nonempty = true }
+            }
+        }
+        if !found { return "missing refined cue ${c.id}" }
+        if !nonempty { return "empty refined cue ${c.id}" }
+    }
+    for it in parsed.items {
+        let known: bool = false
+        for c in chunk { if c.id == it.id { known = true } }
+        if !known { return "unexpected refined id ${it.id}" }
+    }
+    ""
+}
+
+fn load_cached_refinement(path: str, chunk: Vec<Cue>) -> Option<Vec<RefinedItem>> needs { std.sys.Fs } {
+    let text: str = read_text_opt(path) ?? return .None
+    let doc: RefinementDoc = try { std.json.decode<RefinementDoc>(text)? } catch { _ => return .None }
+    let check: str = validate_refinement_items(chunk, ParsedRefinements { ok: true, items: doc.refined.clone(), error: "".clone() })
+    if check.len() > 0 { return .None }
+    .Some(doc.refined)
+}
+
+fn save_refinement_cache(path: str, items: Vec<RefinedItem>) -> () needs { std.sys.Fs } {
+    let doc: RefinementDoc = RefinementDoc { refined: items.clone() }
+    try { std.sys.Fs.write_atomic(path, std.json.encode_pretty<RefinementDoc>(doc))? } catch { _ => () }
+}
+
+fn fallback_outcome(chunk: Vec<Cue>) -> RefineOutcome {
+    let items: Vec<RefinedItem> = Vec.new()
+    for c in chunk { items.push(RefinedItem { id: c.id, text: c.source.clone() }) }
+    RefineOutcome { items, fallbacks: 1 }
+}
+
+/// Proofreads one chunk. Valid results are cached by prompt hash. On truncation or repeated
+/// invalid replies the chunk is split; a single unprovable cue falls back to its original text.
+fn refine_chunk(chunk: Vec<Cue>, before: Vec<Cue>, after: Vec<Cue>, glossary_json: str,
+                source_lang: str, cfg: Config, cache_dir: str) -> RefineOutcome needs { LlmBackend, std.sys.Fs } fails { AppError } {
+    if chunk.len() == 0 { return RefineOutcome { items: Vec.new(), fallbacks: 0 } }
+    let system: str = refine_system_prompt(source_lang)
+    let user: str = refine_user_prompt(chunk.clone(), before.clone(), after.clone(), glossary_json.clone(), source_lang.clone())
+    let key: str = hash_text("$REFINE_PROMPT_VERSION|${cfg.llm_model}|${cfg.llm_temperature}|$system|$user")
+    let cache_path: str = join_path(cache_dir, "$key.json")
+    if load_cached_refinement(cache_path, chunk.clone()) is .Some(cached) {
+        return RefineOutcome { items: cached, fallbacks: 0 }
+    }
+    let base_msgs: Vec<ChatMessage> = Vec.new()
+    base_msgs.push(system_msg(system))
+    base_msgs.push(user_msg(user))
+    let feedback: str = "".clone()
+    let attempt: u64 = 0
+    while attempt < 2 {
+        let msgs: Vec<ChatMessage> = base_msgs.clone()
+        if attempt > 0 {
+            msgs.push(system_msg("Your previous proofreading reply was invalid: $feedback. Reply again with ONLY the corrected JSON object {\"refined\":[{\"id\":...,\"text\":\"...\"}]} covering every requested id exactly once."))
+        }
+        let req: ChatRequest = ChatRequest { messages: msgs, temperature: cfg.llm_temperature, max_tokens: cfg.llm_max_tokens, json_mode: cfg.llm_json_mode }
+        let resp: ChatResponse = try { LlmBackend.complete(req)? } catch {
+            e => fail AppError { message: "source proofreading request failed: ${e.message}" },
+        }
+        if resp.finish_reason == "length" {
+            return refine_split_or_fallback(chunk, before, after, glossary_json, source_lang, cfg, cache_dir)?
+        }
+        let parsed: ParsedRefinements = parse_refinement_reply(resp.content)
+        let err: str = validate_refinement_items(chunk.clone(), parsed)
+        if err.len() == 0 {
+            save_refinement_cache(cache_path, parsed.items.clone())
+            return RefineOutcome { items: parsed.items, fallbacks: 0 }
+        }
+        feedback = err
+        attempt += 1
+    }
+    refine_split_or_fallback(chunk, before, after, glossary_json, source_lang, cfg, cache_dir)?
+}
+
+fn refine_split_or_fallback(chunk: Vec<Cue>, before: Vec<Cue>, after: Vec<Cue>, glossary_json: str,
+                            source_lang: str, cfg: Config, cache_dir: str) -> RefineOutcome needs { LlmBackend, std.sys.Fs } fails { AppError } {
+    if chunk.len() <= 1 {
+        return fallback_outcome(chunk)
+    }
+    let mid: u64 = chunk.len() / 2
+    let left: Vec<Cue> = chunk.slice(0, mid)
+    let right: Vec<Cue> = chunk.slice(mid, chunk.len())
+    let left_before: Vec<Cue> = before.clone()
+    let left_after: Vec<Cue> = take_first(right.clone(), 3)
+    let right_before: Vec<Cue> = take_last(left.clone(), 3)
+    let right_after: Vec<Cue> = after.clone()
+    let a: RefineOutcome = refine_chunk(left, left_before, left_after, glossary_json.clone(), source_lang.clone(), cfg.clone(), cache_dir.clone())?
+    let b: RefineOutcome = refine_chunk(right, right_before, right_after, glossary_json, source_lang, cfg, cache_dir)?
+    let items: Vec<RefinedItem> = Vec.new()
+    for it in a.items { items.push(it.clone()) }
+    for it in b.items { items.push(it.clone()) }
+    RefineOutcome { items, fallbacks: a.fallbacks + b.fallbacks }
+}
+
+fn take_first(cues: Vec<Cue>, n: u64) -> Vec<Cue> {
+    let out: Vec<Cue> = Vec.new()
+    let lim: u64 = if cues.len() < n { cues.len() } else { n }
+    for i in 0..lim { out.push(cues[i].clone()) }
+    out
+}
+
+fn take_last(cues: Vec<Cue>, n: u64) -> Vec<Cue> {
+    let out: Vec<Cue> = Vec.new()
+    let start: u64 = if cues.len() > n { cues.len() - n } else { 0 }
+    for i in start..cues.len() { out.push(cues[i].clone()) }
+    out
+}
+
+pub fn chunk_cues_for_refine(cues: Vec<Cue>, max_chars: u64) -> Vec<Vec<Cue>> {
+    let out: Vec<Vec<Cue>> = Vec.new()
+    let cur: Vec<Cue> = Vec.new()
+    let cur_chars: u64 = 0
+    let limit: u64 = if max_chars < 64 { 64 } else { max_chars }
+    for c in cues {
+        if !c.keep { continue }
+        let clen: u64 = c.source.len() + 24u64
+        if cur.len() > 0 && (cur_chars + clen > limit || cur.len() >= 80) {
+            out.push(cur.clone())
+            cur.clear()
+            cur_chars = 0
+        }
+        cur.push(c.clone())
+        cur_chars += clen
+    }
+    if cur.len() > 0 { out.push(cur) }
+    out
+}
+
+fn find_cue_pos(kept: Vec<Cue>, id: u64) -> u64 {
+    for i in 0..kept.len() {
+        if kept[i].id == id { return i }
+    }
+    0
+}
+
+/// Refines kept source cues in chunks, using the source glossary and neighbouring cues as context.
+pub fn refine_source_cues(cues: Vec<Cue>, glossary_json: str, source_lang: str, cfg: Config, cache_dir: str) -> RefineResult needs { LlmBackend, std.sys.Fs } fails { AppError } {
+    ensure_dir(cache_dir)?
+    let kept: Vec<Cue> = Vec.new()
+    for c in cues.clone() { if c.keep { kept.push(c.clone()) } }
+    let chunks: Vec<Vec<Cue>> = chunk_cues_for_refine(cues.clone(), 12000)
+    let all_items: Vec<RefinedItem> = Vec.new()
+    let fallbacks: u64 = 0
+    let refined_chunks: u64 = 0
+    for chunk in chunks {
+        if chunk.len() == 0 { continue }
+        let first_pos: u64 = find_cue_pos(kept.clone(), chunk[0].id)
+        let last_pos: u64 = find_cue_pos(kept.clone(), chunk[chunk.len() - 1].id)
+        let bstart: u64 = if first_pos > 3 { first_pos - 3 } else { 0 }
+        let before: Vec<Cue> = kept.slice(bstart, first_pos)
+        let aend: u64 = if last_pos + 4 < kept.len() { last_pos + 4 } else { kept.len() }
+        let after: Vec<Cue> = kept.slice(last_pos + 1, aend)
+        let out: RefineOutcome = refine_chunk(chunk, before, after, glossary_json.clone(), source_lang.clone(), cfg.clone(), cache_dir.clone())?
+        for it in out.items { all_items.push(it.clone()) }
+        fallbacks += out.fallbacks
+        refined_chunks += 1
+    }
+    let result: Vec<Cue> = Vec.new()
+    for c in cues {
+        let nc: Cue = c.clone()
+        if nc.keep {
+            let t: str = lookup_refined(all_items, nc.id)
+            if t.len() > 0 { nc.source = t }
+        }
+        result.push(nc)
+    }
+    RefineResult { cues: result, fallback_chunks: fallbacks, refined_chunks }
+}
+
+fn lookup_refined(items: Vec<RefinedItem>, id: u64) -> str {
+    for it in items {
+        if it.id == id { return it.text.clone() }
+    }
+    "".clone()
+}

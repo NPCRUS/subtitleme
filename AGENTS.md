@@ -1,0 +1,80 @@
+# AGENTS.md — SubtitleMe
+
+Instructions for coding agents working in this repository.
+
+## Read first
+
+1. This file and `README.md`.
+2. `docs/architecture.md`, `docs/providers.md`, `docs/audio-native.md`, `docs/development.md`, `docs/toy-run.md`.
+3. The Blood skill shipped with the local compiler: `.toolchain/blood/toolchains/v0.0.23/share/skill/SKILL.md` (also at https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md). Do not code Blood from memory; check `blood guide`, `blood show`, and existing examples.
+
+## Architecture (do not regress into a combined pipeline)
+
+Three independent commands with **no automatic routing between them**:
+
+- **`generate`** — audio → refined, dialogue-only **original-language SRT**. Owns all audio work: probe/audio selection, VAD, chunked Whisper, audio tagging, best-effort diarization, cue builder, dialogue-only filtering, source glossary, source proofreading. Never translates, never builds a target brief, never muxes.
+- **`translate`** — existing subtitles → **target-language SRT**. No VAD/audio/diarization/ASR; no filtering, SDH stripping, song/sign classification, loop guard, or source proofreading. Parses existing cues as-is and translates every cue. Inputs: `.srt`, `.ass/.ssa/.vtt` (ffmpeg format conversion only), or embedded text track in `.mkv` (`--track <index|lang>`; auto if exactly one text track; image tracks error).
+  - Translation context **is** built for existing subtitles too (source context → target brief → chunked translation), purely from subtitle text, because that is what makes translation quality good. This is not "processing the source": every cue/timing/annotation is preserved.
+  - Existing SDH `[laughs]`/`(sighs)`, lyrics `♪`, signs, speaker labels (`NAME:`), `<i>` tags and dash-led multi-speaker cues must be translated/preserved, not dropped.
+  - Dash-led multi-speaker cues: validation requires one dash-led target line per source dash line; `wrap_text` keeps one output line per speaker (may slightly exceed column width, QA flags it). Do not let wrapping merge dash lines or leave a lone dash.
+- **`mux`** — delivery only: `<video> <srt> --lang <lang>` → verified MKV copy. No audio, no LLM.
+- **Caches/artifacts are internal per command** and simplified to two key files for generate (`asr.key`, `refine.key`) and one for translate (`cache.key`). Commands share no work dirs; the SRT is the contract between `generate` and `translate`.
+
+## Key implementation facts / gotchas
+
+- The tool takes Matroska `.mkv` (original request's `.mkf` = `.mkv`).
+- **Source refinement (generate)**: default ON. A source glossary/context pass (`generate_context`, map-reduce for long films) feeds chunked proofreading (`src/refine.blood`, 12k chars, max 80 cues). Fixes ASR errors/names/punctuation/grammar; preserves IDs/timings, never translates/merges/splits. Validates exact IDs, one repair retry, splits on truncation/invalid JSON, falls back to original text per failed chunk. Chunk cache keyed by prompt hash; failed chunks not cached. `--no-refine` skips glossary+proofreading; `--refresh-refine` rebuilds glossary/refinement/preview while keeping audio/ASR cache.
+- **Whole-film Whisper is forbidden**: feeding a 100-minute WAV to whisper.cpp caused repetition loops and lost 3:50–4:20. `run_generate` uses `transcribe_chunked` over VAD windows (≤27 s, padded, non-overlapping, cached in `asr/`). Chunked tokens must NOT be re-filtered against VAD when building cues (`cue_analysis.speech = []`); edge tokens lost first letters (`Таня` → `аня`) otherwise.
+- `generate --dry-run` is **source-language only**: sampled VAD-dense windows → source clips + report.html (raw ASR vs refined, dropped lines, QA, glossary). No full SRT, no translation, no MKV. `vad.json` (VAD-only scan) and `audio.wav` live in the generate work dir; preview caches live in `preview/` and reset via `windows.sig`.
+- `classify_voice_only` (generate only) drops repetition loops (normalized line ≥4× in 3 min or ≥8× total), uses 12k-char batches, splits on truncation/invalid, keeps a single unclassifiable cue. `sanitize_analysis` collapses pathological diarization (`n_spk > 40` or `n_turns >= 20 && n_spk*4 > n_turns`) to UNKNOWN; small clips (e.g. 2 speakers/3 turns) are kept.
+- **Context generation**: generated-dialogue prompts for generate's source glossary; `generate_subtitle_context` (subtitle-mode prompts, no diarization assumption) for translate. Both single-call for ≤12k chars, map-reduce section (≤3500 tokens) → synthesis (8192) for longer, with deterministic sectioned-JSON fallback if synthesis truncates/fails. Existing-subtitle context includes characters, glossary, notes; no speaker_map required.
+- **Translation prompts** (`translate-v3`) take cues as JSON `[{id,text}]` (safe for SDH/lyrics/newlines), preserve all cues/annotations, and must not claim the source was filtered. Dash validation lives in `validate_translation_items`; `wrap_text` handles dash-led cues separately.
+- **Diarization quality** remains best-effort; full toy film produced 623 clusters and is collapsed to UNKNOWN. Do not build translation features on reliable speakers. Diarization is not used by `translate`.
+- **Service isolation**: `dispatch_translate` provides only HTTP + LLM (+ Host Fs/Process/Stdio). It must never provide/need `AudioIntel`, `NativeAudio`, or `Arena`; `dispatch_generate` provides NativeAudio/Arena/ClientFetch/Llm/AudioIntel.Native; `mux` provides no LLM. Adding AudioIntel to translate or target translation to generate breaks the separation.
+- **Deep Seek/auth config**: `Llm.OpenAiCompat` on Blood `pkg/http`, DeepSeek preset `https://api.deepseek.com`, `deepseek-chat`, key env `DEEPSEEK_API_KEY`. Use lowest-cost chat mode; do not switch to `deepseek-reasoner` unasked.
+
+## Environment and toolchain (stay inside the repo)
+
+- Blood 0.0.23 at `.toolchain/blood`; never install deliverables to `~/.local/bin`/`~/.local/share`.
+- Blood caches must be outside the checkout:
+  - `BLOOD_DB=/tmp/opencode/subtitleme-blood-db`
+  - `BLOOD_PKG_CACHE=/tmp/opencode/subtitleme-pkg-cache`
+- Use the local compiler:
+  ```sh
+  export PATH="$PWD/.toolchain/blood/bin:$PATH"
+  export BLOOD_DB=/tmp/opencode/subtitleme-blood-db
+  export BLOOD_PKG_CACHE=/tmp/opencode/subtitleme-pkg-cache
+  export BLOOD_CC="$PWD/scripts/blood-cc.sh"
+  unset LD_LIBRARY_PATH
+  ```
+- Host packages installed: `clang` 22, `lld`, `cmake`, `ninja`, `gcc-c++`, Vulkan headers/loader/glslc, `mkvtoolnix` 104, `ffmpeg` 8.1. No sudo needed for routine work.
+- Launcher: `./subtitleme` sets `SUBTITLEME_HOME`, prepends `vendor/audio/shared/lib` to `LD_LIBRARY_PATH`, loads `./.env` only when `DEEPSEEK_API_KEY` is unset, and execs `bin/subtitleme`.
+- Models/libs are pinned and checksum-verified by `scripts/bootstrap.sh`; binary output is `bin/subtitleme` (gitignored). `scripts/smoke.sh` uses `tools/mock_llm.py` (dev-only Python mock) on port 8877; no real key needed.
+
+## Build, test, finish gates
+
+```sh
+blood check
+BLOOD_NO_VERDICT_CACHE=1 blood test     # 35 tests, all native, via BLOOD_CC wrapper
+blood lint                              # 0 findings (blood-lint.json allows noisy style rules)
+blood build subtitleme.main -o ./bin/subtitleme
+scripts/smoke.sh
+```
+
+- Tests live in sibling `*_tests.blood` files. Use fake `LlmBackend` layers (`FakeLlm.Stateless`, `FakeRefiner.Good/Bad`) and `MemFs`/Mock server; no live API in unit tests.
+- `BLOOD_CC=scripts/blood-cc.sh` adds `-Wl,-rpath,$ROOT/vendor/audio/shared/lib` on link steps so Blood test binaries spawned from `/tmp` (without `LD_LIBRARY_PATH`) load shared sherpa/ONNX Runtime libs. Always use it for `blood test`/`blood build`.
+- `blood lint` must exit 0; do not add new lint overrides without reason.
+
+## Secrets
+
+- DeepSeek key lives only in `./.env` (mode 0600, gitignored). It was supplied by the owner. Never print it, copy it into docs/tests/config, or pass it on CLI args.
+- For live checks, prefer small synthetic MKVs first; toy full generation is long (~25 min cold: ~9 min analysis + ~13 min chunked ASR + glossary/refinement). Mock-LLM smoke tests are free and cover mechanics.
+- Toy separated-command run completed Dec 27 with real DeepSeek: `Gor`ko_2013_BDRip_by_Dalemake.ru.srt` (1366 cues, 18 refinement chunks/0 fallbacks), `Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt` (1366 cues, 0 missing), `Gor`ko_2013_BDRip_by_Dalemake.en.mkv` (verified; source untouched; English default + Russian non-default tracks). Generate cache `.tmp/toy-new/work/`; translate cache `.subtitleme/translate/Gor...ru-en/`. Old combined-pipeline `.en.*` artifacts were removed.
+- Live DeepSeek was verified under the new commands on synthetic path: `generate` (glossary + proofreading) → `translate` (EN→RU) and embedded-track EN→ZH (SDH/italics preserved; dash-led layout enforced by validation + wrapping).
+
+## Style
+
+- Blood conventions: `pub`/`priv`, `let` immutable bindings (no `let mut`), services for effects, explicit `fails`, `?`/`??`, one statement per line, no trailing semicolons. Locals are mutable unless borrowed; uninitialized `let x: T;` is not allowed — use if-expressions/helpers.
+- Do not put literal `\"` incorrectly in generated Blood strings (escaped double quotes inside double-quoted strings); avoid backslash-quote-heavy logs by using plain paths.
+- Keep prompts versioned (`CONTEXT_PROMPT_VERSION`, `SUBTITLE_CONTEXT_PROMPT_VERSION`, `BRIEF_PROMPT_VERSION`, `TRANSLATE_PROMPT_VERSION`, `REFINE_PROMPT_VERSION`); cache keys include prompt content/version.
+- Never log API keys or full request headers.

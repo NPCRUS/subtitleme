@@ -1,0 +1,440 @@
+namespace subtitleme
+
+// ============================================================================
+// generate: audio -> refined original-language dialogue-only SRT
+// ============================================================================
+
+// ---------- artifact helpers ----------
+
+pub fn load_analysis_cache(path: str) -> Option<AudioAnalysis> needs { std.sys.Fs } {
+    match read_text_opt(path) {
+        .Some(t) => try { .Some(std.json.decode<AudioAnalysis>(t)?) } catch { _ => .None },
+        .None => .None,
+    }
+}
+
+pub fn save_analysis_cache(path: str, a: AudioAnalysis) -> () needs { std.sys.Fs } fails { AppError } {
+    write_text_atomic(path, std.json.encode_pretty<AudioAnalysis>(a))?
+}
+
+pub fn load_transcript_cache(path: str) -> Option<Transcript> needs { std.sys.Fs } {
+    match read_text_opt(path) {
+        .Some(t) => try { .Some(std.json.decode<Transcript>(t)?) } catch { _ => .None },
+        .None => .None,
+    }
+}
+
+pub fn save_transcript_cache(path: str, tr: Transcript) -> () needs { std.sys.Fs } fails { AppError } {
+    write_text_atomic(path, std.json.encode_pretty<Transcript>(tr))?
+}
+
+pub fn save_cues(path: str, cues: Vec<Cue>) -> () needs { std.sys.Fs } fails { AppError } {
+    let doc: CueList = CueList { cues: cues.clone() }
+    write_text_atomic(path, std.json.encode_pretty<CueList>(doc))?
+}
+
+pub fn load_cues(path: str) -> Option<Vec<Cue>> needs { std.sys.Fs } {
+    match read_text_opt(path) {
+        .Some(t) => try {
+            let doc: CueList = std.json.decode<CueList>(t)?
+            .Some(doc.cues)
+        } catch { _ => .None },
+        .None => .None,
+    }
+}
+
+pub fn analyze_audio(wav: str, cfg: Config, with_diarization: bool, out_path: str) -> AudioAnalysis needs { AudioIntel } fails { AppError } {
+    let opts: AnalyzeOptions = if with_diarization {
+        AnalyzeOptions {
+            vad_model: cfg.vad_model.clone(),
+            seg_model: cfg.seg_model.clone(),
+            emb_model: cfg.emb_model.clone(),
+            tag_model: cfg.tag_model.clone(),
+            tag_labels: cfg.tag_labels.clone(),
+            num_speakers: cfg.num_speakers,
+            n_threads: if cfg.whisper_threads >= 4 { 4 } else { cfg.whisper_threads },
+            run_tags: true,
+            out_path: out_path.clone(),
+        }
+    } else {
+        AnalyzeOptions {
+            vad_model: cfg.vad_model.clone(),
+            seg_model: "".clone(),
+            emb_model: "".clone(),
+            tag_model: "".clone(),
+            tag_labels: "".clone(),
+            num_speakers: 0,
+            n_threads: 1,
+            run_tags: false,
+            out_path: out_path.clone(),
+        }
+    }
+    let out: AudioAnalysis = try {
+        AudioIntel.analyze(wav, opts)?
+    } catch {
+        e => fail AppError { message: "audio analysis failed: ${e.message}" },
+    }
+    sanitize_analysis(out)
+}
+
+/// Guards downstream stages against pathological diarization (e.g. hundreds of clusters on a long
+/// film). When clustering is clearly unreliable, collapse speaker labels to UNKNOWN and let the
+/// context LLM identify characters from dialogue instead of a noisy cluster dump.
+pub fn sanitize_analysis(a: AudioAnalysis) -> AudioAnalysis {
+    let n_turns: u64 = a.diarization.turns.len()
+    let n_spk: u64 = a.diarization.num_speakers
+    if n_turns == 0 { return a.clone() }
+    if n_spk > 40 || (n_turns >= 20 && n_spk * 4 > n_turns) {
+        let turns: Vec<SpeakerTurn> = Vec.new()
+        for t in a.diarization.turns {
+            let nt: SpeakerTurn = t.clone()
+            nt.speaker = "UNKNOWN".clone()
+            turns.push(nt)
+        }
+        let warnings: Vec<str> = a.warnings.clone()
+        warnings.push("diarization unreliable (${n_spk} clusters for ${n_turns} turns); speaker labels collapsed to UNKNOWN".clone())
+        return AudioAnalysis {
+            duration_ms: a.duration_ms,
+            speech: a.speech.clone(),
+            diarization: Diarization { num_speakers: 0, turns },
+            tags: a.tags.clone(),
+            warnings,
+        }
+    }
+    a.clone()
+}
+
+pub fn transcribe_audio(wav: str, cfg: Config, language: str, out_path: str) -> Transcript needs { AudioIntel } fails { AppError } {
+    let lang: str = if language.len() == 0 || language == "und" || language == "auto" { "auto".clone() } else { language.clone() }
+    let opts: TranscribeOptions = TranscribeOptions {
+        language: lang,
+        whisper_model: cfg.whisper_model.clone(),
+        n_threads: cfg.whisper_threads,
+        use_gpu: cfg.use_gpu,
+        initial_prompt: cfg.initial_prompt.clone(),
+        out_path: out_path.clone(),
+    }
+    let out: Transcript = try {
+        AudioIntel.transcribe(wav, opts)?
+    } catch {
+        e => fail AppError { message: "speech recognition failed: ${e.message}" },
+    }
+    out
+}
+
+/// Turns full-film VAD speech regions into non-overlapping ASR windows (merge gaps <= 1 s,
+/// cap ~27 s, pad each side by up to 300 ms without crossing neighbours). Chunk-level Whisper
+/// avoids the repetition loops / non-speech hallucinations seen when feeding an entire film at once.
+pub fn build_asr_windows(analysis: AudioAnalysis) -> Vec<SpeechRegion> {
+    let wins: Vec<SpeechRegion> = Vec.new()
+    let n: u64 = analysis.speech.len()
+    if n == 0 { return wins }
+    let src: Vec<SpeechRegion> = analysis.speech.clone()
+    // Sort defensively by start time (selection into a fresh list).
+    let arr: Vec<SpeechRegion> = Vec.new()
+    let used: Vec<bool> = Vec.filled(n, false)
+    for _ in 0..n {
+        let bi: u64 = 0
+        let bf: bool = false
+        for j in 0..n {
+            if !used[j] && (!bf || src[j].start_ms < src[bi].start_ms) {
+                bi = j
+                bf = true
+            }
+        }
+        used[bi] = true
+        arr.push(src[bi])
+    }
+    // Group speech regions.
+    let group_start: u64 = 0
+    let group_end: u64 = 0
+    let group_has: bool = false
+    let first_idx: u64 = 0
+    let last_idx: u64 = 0
+    for i in 0..n {
+        let r: SpeechRegion = arr[i]
+        if !group_has {
+            group_start = r.start_ms
+            group_end = r.end_ms
+            first_idx = i
+            last_idx = i
+            group_has = true
+        } else {
+            let gap: u64 = if r.start_ms > group_end { r.start_ms - group_end } else { 0 }
+            let combined_end: u64 = if r.end_ms > group_end { r.end_ms } else { group_end }
+            if gap <= 1000 && combined_end - group_start <= 27000 {
+                group_end = combined_end
+                last_idx = i
+            } else {
+                push_padded_window(mut wins, arr.clone(), group_start, group_end, first_idx, last_idx)
+                group_start = r.start_ms
+                group_end = r.end_ms
+                first_idx = i
+                last_idx = i
+            }
+        }
+    }
+    if group_has {
+        push_padded_window(mut wins, arr.clone(), group_start, group_end, first_idx, last_idx)
+    }
+    wins
+}
+
+priv fn push_padded_window(mut wins: Vec<SpeechRegion>, arr: Vec<SpeechRegion>, gs: u64, ge: u64, first_idx: u64, last_idx: u64) {
+    let pad_before: u64 = if first_idx > 0 {
+        let prev_end: u64 = arr[first_idx - 1].end_ms
+        let gap: u64 = if gs > prev_end { gs - prev_end } else { 0 }
+        let half: u64 = gap / 2
+        if half < 300 { half } else { 300 }
+    } else { 0 }
+    let pad_after: u64 = if last_idx + 1 < arr.len() {
+        let next_start: u64 = arr[last_idx + 1].start_ms
+        let gap: u64 = if next_start > ge { next_start - ge } else { 0 }
+        let half: u64 = gap / 2
+        if half < 300 { half } else { 300 }
+    } else { 0 }
+    let s: u64 = if gs > pad_before { gs - pad_before } else { 0 }
+    let e: u64 = ge + pad_after
+    if e > s + 300 { wins.push(SpeechRegion { start_ms: s, end_ms: e }) }
+}
+
+/// Transcribes a full film in VAD-sized windows, caching each window's transcript. Offsets are
+/// applied while merging so the result has film-relative timestamps.
+pub fn transcribe_chunked(full_wav: str, analysis: AudioAnalysis, cfg: Config, hint: str, asr_dir: str) -> Transcript needs { AudioIntel, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let wins: Vec<SpeechRegion> = build_asr_windows(analysis)
+    let total_ms: u64 = analysis.duration_ms
+    if wins.len() == 0 {
+        fail AppError { message: "no speech regions were detected in the audio; cannot transcribe" }
+    }
+    ensure_dir(asr_dir)?
+    log(cfg, "transcribing ${wins.len()} speech windows (~${total_ms / 60000} min film) in chunks; cached per window...")
+    let merged: Vec<AsrToken> = Vec.new()
+    let merged_segs: Vec<AsrSegment> = Vec.new()
+    let language: str = if hint.len() > 0 { hint } else { "und".clone() }
+    let mut_lang: str = language.clone()
+    let idx: u64 = 0
+    for w in wins {
+        idx += 1
+        let dur: u64 = w.end_ms - w.start_ms
+        let base: str = "chunk_${idx}_${w.start_ms}_${w.end_ms}".clone()
+        let wav_path: str = join_path(asr_dir, "$base.wav")
+        let json_path: str = join_path(asr_dir, "$base.json")
+        let tr_opt: Option<Transcript> = load_transcript_cache(json_path)
+        let tr: Transcript = match tr_opt {
+            .Some(t) => t,
+            .None => {
+                // Extract this window from the already-16k mono WAV.
+                let args: Vec<str> = [
+                    "-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(),
+                    "-ss".clone(), format_seconds_precise(w.start_ms),
+                    "-t".clone(), format_seconds_precise(dur),
+                    "-i".clone(), full_wav.clone(),
+                    "-ac".clone(), "1".clone(), "-ar".clone(), "16000".clone(),
+                    "-c:a".clone(), "pcm_s16le".clone(), wav_path.clone(),
+                ]
+                let r: ToolResult = run_tool("ffmpeg", args)
+                if !r.ok { fail AppError { message: "ASR window extraction failed: ${std.text.trim(r.stderr)}" } }
+                let t: Transcript = transcribe_audio(wav_path.clone(), cfg.clone(), hint.clone(), json_path.clone())?
+                save_transcript_cache(json_path, t.clone())?
+                remove_quiet(wav_path)
+                t
+            },
+        }
+        if mut_lang == "und" && tr.language.len() > 0 && tr.language != "und" { mut_lang = tr.language.clone() }
+        for seg in tr.segments {
+            let ns: AsrSegment = seg.clone()
+            ns.start_ms = seg.start_ms + w.start_ms
+            ns.end_ms = seg.end_ms + w.start_ms
+            merged_segs.push(ns)
+        }
+        for tok in tr.tokens {
+            let nt: AsrToken = tok.clone()
+            nt.start_ms = tok.start_ms + w.start_ms
+            nt.end_ms = tok.end_ms + w.start_ms
+            merged.push(nt)
+        }
+        if idx % 10 == 0 || idx == wins.len() {
+            log(cfg, "  transcribed window $idx/${wins.len()}")
+        }
+    }
+    Transcript { language: mut_lang, duration_ms: total_ms, segments: merged_segs, tokens: merged }
+}
+
+
+pub fn log(cfg: Config, msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+pub fn count_kept(cues: Vec<Cue>) -> u64 {
+    let n: u64 = 0
+    for c in cues { if c.keep { n += 1 } }
+    n
+}
+
+priv fn byte_len(s: str) -> u64 { s.len() }
+
+fn run_and_cache_analysis(wav: str, cfg: Config, with_diar: bool, out_path: str) -> AudioAnalysis needs { AudioIntel, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    log(cfg, "analyzing audio (VAD, diarization, audio tags)...")
+    let a: AudioAnalysis = analyze_audio(wav, cfg, with_diar, out_path)?
+    save_analysis_cache(out_path, a.clone())?
+    if a.warnings.len() > 0 {
+        for w in a.warnings { if w.len() > 0 { log(cfg, "audio warning: $w") } }
+    }
+    log(cfg, "diarization: ${a.diarization.num_speakers} speakers, ${a.diarization.turns.len()} turns, ${a.speech.len()} speech regions")
+    a
+}
+
+pub fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    if path_exists(path) {
+        try { std.sys.Fs.remove_tree(path)? } catch { _ => () }
+    }
+}
+
+/// Removes generate-derived artifacts (audio/ASR/dialogue/glossary/refinement/preview).
+pub fn reset_generate_cache(work: str) needs { std.sys.Fs } {
+    for rel in ["asr.key".clone(), "refine.key".clone(), "vad.key".clone(), "vad.json".clone(), "audio.wav".clone(), "analysis.json".clone(), "transcript.json".clone(), "dialogue.json".clone(), "glossary.json".clone(), "refined.json".clone()] {
+        remove_quiet(join_path(work, rel))
+    }
+    for sub in ["asr".clone(), "refine".clone(), "preview".clone()] {
+        remove_dir_quiet(join_path(work, sub))
+    }
+}
+
+pub fn preflight_generate(cfg: Config) -> Option<str> needs { std.sys.Fs } {
+    if !path_exists(cfg.input.clone()) { return .Some("input file not found: ${cfg.input}") }
+    if cfg.llm_key.len() == 0 { return .Some("missing API key: export ${cfg.llm_key_env} (DeepSeek key for the default preset)") }
+    if !path_exists(cfg.whisper_model.clone()) { return .Some("Whisper model not found: ${cfg.whisper_model} (run scripts/bootstrap.sh)") }
+    if !path_exists(cfg.vad_model.clone()) { return .Some("VAD model not found: ${cfg.vad_model}") }
+    if !path_exists(cfg.seg_model.clone()) { return .Some("diarization segmentation model not found: ${cfg.seg_model}") }
+    if !path_exists(cfg.emb_model.clone()) { return .Some("speaker embedding model not found: ${cfg.emb_model}") }
+    .None
+}
+
+/// Step A: audio -> refined, dialogue-only original-language SRT. No translation, no muxing.
+pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let info: MediaInfo = probe_media(cfg.input.clone())?
+    if info.audio.len() == 0 { fail AppError { message: "input has no audio stream; generate needs audio" } }
+    let audio_stream: StreamInfo = select_audio(cfg.clone(), info.clone())?
+    let work: str = generate_work_dir(cfg.clone())
+    ensure_dir(work)?
+    let hint: str = match cfg.from { .Some(x) => x.clone(), .None => "".clone() }
+    let from_key: str = if hint.len() > 0 { hint.clone() } else { "auto".clone() }
+    let asr_key: str = hash_text("generate-asr-v1|${cfg.input}|${info.duration_ms}|${audio_stream.index}|${audio_stream.codec}|$from_key|${cfg.whisper_model}|${cfg.vad_model}|${cfg.seg_model}|${cfg.emb_model}|${cfg.tag_model}|${cfg.tag_labels}|${cfg.llm_model}|${cfg.llm_temperature}")
+    let key_path: str = join_path(work, "asr.key")
+    if path_exists(key_path.clone()) {
+        let old_key: str = std.text.trim(read_text_or(key_path.clone(), "")).clone()
+        if old_key != asr_key {
+            log(cfg.clone(), "input, audio, language or models changed; resetting generate cache")
+            reset_generate_cache(work.clone())
+        }
+    }
+    ensure_dir(work)?
+    write_text_atomic(key_path, asr_key)?
+    log(cfg.clone(), "generate: ${file_name(cfg.input.clone())} (${format_mmss(info.duration_ms)}) -> original-language subtitles")
+
+    let wav: str = join_path(work.clone(), "audio.wav")
+    if !path_exists(wav.clone()) {
+        log(cfg.clone(), "extracting 16 kHz audio (stream ${audio_stream.index}: ${audio_stream.codec})...")
+        extract_audio_wav(cfg.input.clone(), audio_stream.clone(), wav.clone())?
+    }
+
+    let analysis_path: str = join_path(work.clone(), "analysis.json")
+    let analysis: AudioAnalysis = match load_analysis_cache(analysis_path.clone()) {
+        .Some(a) => sanitize_analysis(a),
+        .None => run_and_cache_analysis(wav.clone(), cfg.clone(), true, analysis_path)?,
+    }
+    let whisper_hint: str = if cfg.from.is_some() { hint.clone() } else { "".clone() }
+    let transcript_path: str = join_path(work.clone(), "transcript.json")
+    let tr: Transcript = match load_transcript_cache(transcript_path.clone()) {
+        .Some(t) => t,
+        .None => {
+            log(cfg.clone(), "transcribing speech window-by-window (whisper.cpp, language=${if whisper_hint.len() > 0 { whisper_hint } else { "auto" }} )...")
+            let t: Transcript = transcribe_chunked(wav.clone(), analysis.clone(), cfg.clone(), whisper_hint.clone(), join_path(work.clone(), "asr"))?
+            save_transcript_cache(transcript_path, t.clone())?
+            t
+        },
+    }
+    let detected: str = match cfg.from {
+        .Some(x) => x.clone(),
+        .None => if tr.language.len() > 0 && tr.language != "und" { tr.language.clone() } else { "und".clone() },
+    }
+
+    let dialogue_path: str = join_path(work.clone(), "dialogue.json")
+    let cues: Vec<Cue> = match load_cues(dialogue_path.clone()) {
+        .Some(c) => c,
+        .None => {
+            log(cfg.clone(), "building cues from ${tr.tokens.len()} tokens; filtering to spoken dialogue only...")
+            let cue_analysis: AudioAnalysis = analysis.clone()
+            cue_analysis.speech = Vec.new()
+            let raw: Vec<Cue> = build_cues_from_transcript(tr.clone(), cue_analysis)
+            let pre: Vec<Cue> = prefilter_transcript_cues(raw, analysis.clone())
+            let filtered: Vec<Cue> = classify_voice_only(pre, detected.clone(), cfg.clone())?
+            save_cues(dialogue_path.clone(), filtered.clone())?
+            filtered
+        },
+    }
+    let kept_n: u64 = count_kept(cues.clone())
+    if kept_n == 0 { fail AppError { message: "no dialogue cues were produced from the audio" } }
+    log(cfg.clone(), "dialogue cues: $kept_n kept, ${cues.len() - kept_n} dropped; detected source language: ${lang_display(detected.clone())}")
+
+    // Refinement cache key: only proofreading/glossary invalidates; audio/ASR/dialogue stay cached.
+    let dialogue_text: str = read_text_or(dialogue_path.clone(), "")
+    let refine_key: str = hash_text("generate-refine-v1|$detected|${cfg.llm_model}|${cfg.llm_temperature}|${cfg.no_refine}|$dialogue_text")
+    let rkey_path: str = join_path(work.clone(), "refine.key")
+    let mut_rebuild_refine: bool = cfg.refresh_refine
+    if path_exists(rkey_path.clone()) && !cfg.refresh_refine {
+        let old_rkey: str = std.text.trim(read_text_or(rkey_path.clone(), "")).clone()
+        if old_rkey != refine_key { mut_rebuild_refine = true }
+    } else {
+        mut_rebuild_refine = true
+    }
+    if mut_rebuild_refine {
+        remove_quiet(join_path(work.clone(), "glossary.json"))
+        remove_quiet(join_path(work.clone(), "refined.json"))
+        remove_dir_quiet(join_path(work.clone(), "refine"))
+        remove_dir_quiet(join_path(work.clone(), "preview"))
+        write_text_atomic(rkey_path, refine_key)?
+    }
+
+    let refined_path: str = join_path(work.clone(), "refined.json")
+    let refined: Vec<Cue> = if cfg.no_refine {
+        let raw_cues: Vec<Cue> = cues.clone()
+        save_cues(refined_path.clone(), raw_cues.clone())?
+        log(cfg.clone(), "source refinement skipped (--no-refine)")
+        raw_cues
+    } else {
+        match load_cues(refined_path.clone()) {
+            .Some(c) => {
+                log(cfg.clone(), "reusing cached source glossary + proofreading")
+                c
+            },
+            .None => {
+                let glossary_path: str = join_path(work.clone(), "glossary.json")
+                let glossary_json: str = match read_text_opt(glossary_path.clone()) {
+                    .Some(t) => if std.text.trim(t.clone()).len() > 0 { t } else { generate_and_save_glossary(cues.clone(), detected.clone(), cfg.clone(), glossary_path.clone())? },
+                    .None => generate_and_save_glossary(cues.clone(), detected.clone(), cfg.clone(), glossary_path)?
+                }
+                log(cfg.clone(), "source glossary ready (${byte_len(glossary_json.clone())} bytes); proofreading source subtitles...")
+                let rr: RefineResult = refine_source_cues(cues.clone(), glossary_json, detected.clone(), cfg.clone(), join_path(work.clone(), "refine"))?
+                if rr.fallback_chunks > 0 { log(cfg.clone(), "warning: ${rr.fallback_chunks} refinement chunk(s) fell back to original ASR text") }
+                log(cfg.clone(), "source proofreading complete (${rr.refined_chunks} chunks, ${rr.fallback_chunks} fallbacks)")
+                let out_cues: Vec<Cue> = rr.cues
+                save_cues(refined_path.clone(), out_cues.clone())?
+                out_cues
+            },
+        }
+    }
+
+    let srt_path: str = generate_output_srt(cfg.clone(), detected.clone())
+    let srt: str = render_srt(refined.clone(), detected.clone(), cfg.max_columns)
+    write_text_atomic(srt_path.clone(), srt)?
+    log(cfg.clone(), "wrote $srt_path (${kept_n} cues, source language ${lang_display(detected)})")
+    log(cfg.clone(), "next: subtitleme translate $srt_path --to <target-lang>")
+}
+
+fn generate_and_save_glossary(cues: Vec<Cue>, source_lang: str, cfg: Config, path: str) -> str needs { LlmBackend, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    log(cfg, "generating source glossary / names from filtered dialogue...")
+    let js: str = generate_context(cues, source_lang, cfg)?
+    write_text_atomic(path, js.clone())?
+    js
+}

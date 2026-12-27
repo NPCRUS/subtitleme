@@ -1,0 +1,196 @@
+namespace subtitleme
+
+@derive(Show)
+pub struct AudioError { pub message: str }
+
+@derive(std.Json, Copy)
+pub struct SpeechRegion {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+@derive(std.Json)
+pub struct SpeakerTurn {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub speaker: str,
+    pub confidence: f64,
+}
+
+@derive(std.Json)
+pub struct Diarization {
+    pub num_speakers: u64,
+    pub turns: Vec<SpeakerTurn>,
+}
+
+@derive(std.Json)
+pub struct AudioTagEvent {
+    pub name: str,
+    pub prob: f64,
+}
+
+@derive(std.Json)
+pub struct TagWindow {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub events: Vec<AudioTagEvent>,
+}
+
+@derive(std.Json)
+pub struct AudioAnalysis {
+    pub duration_ms: u64,
+    pub speech: Vec<SpeechRegion>,
+    pub diarization: Diarization,
+    pub tags: Vec<TagWindow>,
+    pub warnings: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct AsrSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: str,
+    pub no_speech_prob: f64,
+}
+
+@derive(std.Json)
+pub struct AsrToken {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub p: f64,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct Transcript {
+    pub language: str,
+    pub duration_ms: u64,
+    pub segments: Vec<AsrSegment>,
+    pub tokens: Vec<AsrToken>,
+}
+
+pub struct TranscribeOptions {
+    pub language: str,
+    pub whisper_model: str,
+    pub n_threads: u64,
+    pub use_gpu: bool,
+    pub initial_prompt: str,
+    pub out_path: str,
+}
+
+pub struct AnalyzeOptions {
+    pub vad_model: str,
+    pub seg_model: str,
+    pub emb_model: str,
+    pub tag_model: str,
+    pub tag_labels: str,
+    pub num_speakers: u64,
+    pub n_threads: u64,
+    pub run_tags: bool,
+    pub out_path: str,
+}
+
+/// Audio understanding seam. The pipeline depends only on this service.
+pub service AudioIntel {
+    fn transcribe(wav: str, opts: TranscribeOptions) -> Transcript fails { AudioError }
+    fn analyze(wav: str, opts: AnalyzeOptions) -> AudioAnalysis fails { AudioError }
+}
+
+/// Decodes the JSON document written by native/sm_audio.c (sm_analyze).
+pub fn decode_analysis_file(text: str) -> AudioAnalysis fails { AudioError } {
+    let root: std.json.Cursor = std.json.Cursor.new(text)
+    let ok: bool = try { root.bool_or("ok", false)? } catch { _ => fail AudioError { message: "invalid native analysis JSON" } }
+    if !ok {
+        let msg: str = try { root.str_or("error", "native analysis failed")? } catch { _ => "native analysis failed".clone() }
+        fail AudioError { message: msg }
+    }
+    let a: std.json.Cursor = try { root.field("analysis")? } catch { _ => fail AudioError { message: "missing analysis object" } }
+    let duration_ms: u64 = try { a.u64_or("duration_ms", 0)? } catch { _ => 0 }
+    let speech: Vec<SpeechRegion> = try { decode_cursor<Vec<SpeechRegion>>(a.field("speech")?)? } catch { _ => fail AudioError { message: "bad speech in native analysis" } }
+    let diarization: Diarization = try { decode_cursor<Diarization>(a.field("diarization")?)? } catch { _ => fail AudioError { message: "bad diarization in native analysis" } }
+    let tags: Vec<TagWindow> = try { decode_cursor<Vec<TagWindow>>(a.field("tags")?)? } catch { _ => fail AudioError { message: "bad tags in native analysis" } }
+    let warnings: Vec<str> = try { decode_cursor<Vec<str>>(a.field("warnings")?)? } catch { _ => Vec.new() }
+    AudioAnalysis { duration_ms, speech, diarization, tags, warnings }
+}
+
+fn decode_cursor<T: std.Json>(c: std.json.Cursor) -> T fails { std.json.Bad } {
+    c.decode<T>()?
+}
+
+/// Decodes the JSON document written by native/sm_audio.c (sm_transcribe).
+pub fn decode_transcript_file(text: str) -> Transcript fails { AudioError } {
+    let root: std.json.Cursor = std.json.Cursor.new(text)
+    let ok: bool = try { root.bool_or("ok", false)? } catch { _ => fail AudioError { message: "invalid native transcript JSON" } }
+    if !ok {
+        let msg: str = try { root.str_or("error", "native transcription failed")? } catch { _ => "native transcription failed".clone() }
+        fail AudioError { message: msg }
+    }
+    let language: str = try { root.str_or("language", "und")? } catch { _ => "und".clone() }
+    let duration_ms: u64 = try { root.u64_or("duration_ms", 0)? } catch { _ => 0 }
+    let segments: Vec<AsrSegment> = try { decode_cursor<Vec<AsrSegment>>(root.field("segments")?)? } catch { _ => fail AudioError { message: "bad segments in native transcript" } }
+    let tokens: Vec<AsrToken> = try { decode_cursor<Vec<AsrToken>>(root.field("tokens")?)? } catch { _ => fail AudioError { message: "bad tokens in native transcript" } }
+    Transcript { language, duration_ms, segments, tokens }
+}
+
+pub fn error_text_file(text: str) -> str {
+    let root: std.json.Cursor = std.json.Cursor.new(text)
+    try { root.str_or("error", "native audio call failed")? } catch { _ => "native audio call failed".clone() }
+}
+
+/// Checks whether a speech region overlaps [a, b) by at least `min_ms`.
+pub fn overlap_ms(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let lo: u64 = if a0 > b0 { a0 } else { b0 }
+    let hi: u64 = if a1 < b1 { a1 } else { b1 }
+    if hi > lo { hi - lo } else { 0 }
+}
+
+/// Dominant speaker turn for [start, end), or "" if none overlaps meaningfully.
+pub fn dominant_speaker(a: AudioAnalysis, start_ms: u64, end_ms: u64) -> Option<str> {
+    let best: str = "".clone()
+    let best_overlap: u64 = 0
+    for t in a.diarization.turns {
+        let ov: u64 = overlap_ms(start_ms, end_ms, t.start_ms, t.end_ms)
+        if ov > best_overlap {
+            best_overlap = ov
+            best = t.speaker.clone()
+        }
+    }
+    if best_overlap * 4 >= (end_ms - start_ms) || best_overlap >= 300 {
+        .Some(best)
+    } else {
+        .None
+    }
+}
+
+pub fn speech_overlap_ms(a: AudioAnalysis, start_ms: u64, end_ms: u64) -> u64 {
+    let total: u64 = 0
+    for s in a.speech {
+        total += overlap_ms(start_ms, end_ms, s.start_ms, s.end_ms)
+    }
+    total
+}
+
+/// True when audio tags around [start, end) strongly suggest music/singing and not speech.
+pub fn looks_like_song(a: AudioAnalysis, start_ms: u64, end_ms: u64) -> bool {
+    let music: f64 = 0.0
+    let speech: f64 = 0.0
+    let hits: u64 = 0
+    for w in a.tags {
+        if overlap_ms(start_ms, end_ms, w.start_ms, w.end_ms) == 0 { continue }
+        hits += 1
+        for e in w.events {
+            let n: str = e.name.clone()
+            if n == "Singing" || n == "Music" || n == "Song" || n == "Vocal music" || n == "Choir" {
+                if e.prob > music { music = e.prob }
+            }
+            if n == "Speech" || n == "Male speech, man speaking" || n == "Female speech, woman speaking" || n == "Conversation" || n == "Narration, monologue" || n == "Speech synthesizer" {
+                if e.prob > speech { speech = e.prob }
+            }
+        }
+    }
+    if hits == 0 { return false }
+    music >= 0.25 && music > speech * 1.5
+}
+
+/// Full film duration from analysis (fallback when ASR output lacks it).
+pub fn analysis_duration_ms(a: AudioAnalysis) -> u64 { a.duration_ms }

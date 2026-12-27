@@ -1,0 +1,50 @@
+namespace subtitleme
+
+test "command path helpers" {
+    let cfg = default_config()
+    cfg.input = "movies/Film.mkv".clone()
+    assert generate_work_dir(cfg) == "movies/.subtitleme/generate/Film"
+    assert generate_output_srt(cfg, "ru".clone()) == "movies/Film.ru.srt"
+    cfg.output = .Some("out/custom.srt".clone())
+    assert generate_output_srt(cfg, "ru".clone()) == "out/custom.srt"
+    cfg.output = .None
+    cfg.to = "en".clone()
+    cfg.input = "movies/Film.ru.srt".clone()
+    assert translate_work_dir(cfg) == "movies/.subtitleme/translate/Film.ru-en"
+    assert translate_output_srt(cfg) == "movies/Film.ru.en.srt"
+    cfg.input = "movies/Film.mkv".clone()
+    cfg.language = "en".clone()
+    assert mux_output_mkv(cfg) == "movies/Film.en.mkv"
+    cfg.in_place = true
+    assert mux_output_mkv(cfg) == "movies/Film.mkv"
+    assert parse_iso_lang("cn") == "zh-Hans"
+    assert parse_iso_lang("ZH-TW") == "zh-Hant"
+    assert parse_iso_lang("russian") == "ru"
+}
+
+test "srt dash dialogue and bracket cleanup" {
+    let lines: Vec<str> = ["- Hello <i>there</i>", "- [laughs] General Kenobi"]
+    let txt = normalize_srt_text(lines)
+    assert txt == "- Hello there\n- [laughs] General Kenobi"
+    assert remove_bracket_tags("Hello [door slams] world") == "Hello world"
+    assert remove_bracket_tags("♪ La la ♪") == "La la"
+    assert !has_word_chars("♪ ♪")
+    assert has_word_chars("Привет")
+}
+
+test "wrap preserves all text and limits columns" {
+    let text = "This is a fairly long subtitle line that should wrap onto two lines without dropping any words at all."
+    let wrapped = wrap_text(text, 42, 2)
+    let lines = wrapped.split("\n")
+    assert lines.len() <= 2
+    assert replace_all(wrapped, "\n", " ") == text
+}
+
+test "hash is deterministic 16 hex chars" {
+    let a = hash_text("hello world")
+    let b = hash_text("hello world")
+    let c = hash_text("hello worle")
+    assert a == b
+    assert a != c
+    assert a.len() == 16
+}

@@ -1,0 +1,111 @@
+namespace subtitleme
+
+fn empty_analysis() -> AudioAnalysis {
+    AudioAnalysis {
+        duration_ms: 20000,
+        speech: Vec.new(),
+        diarization: Diarization { num_speakers: 0, turns: Vec.new() },
+        tags: Vec.new(),
+        warnings: Vec.new(),
+    }
+}
+
+test "token grouping never splits mid-word and splits at sentence boundaries" {
+    let toks: Vec<AsrToken> = Vec.new()
+    // Build a synthetic Russian-like sequence with subword pieces.
+    toks.push(AsrToken { start_ms: 0, end_ms: 200, p: 0.9, text: " При".clone() })
+    toks.push(AsrToken { start_ms: 200, end_ms: 300, p: 0.9, text: "вет".clone() })
+    toks.push(AsrToken { start_ms: 300, end_ms: 400, p: 0.9, text: ",".clone() })
+    toks.push(AsrToken { start_ms: 400, end_ms: 600, p: 0.9, text: " как".clone() })
+    toks.push(AsrToken { start_ms: 600, end_ms: 800, p: 0.9, text: " дела?".clone() })
+    toks.push(AsrToken { start_ms: 1400, end_ms: 1600, p: 0.9, text: " Спасибо".clone() })
+    // A long gap inside a word must not split the word either.
+        let tr: Transcript = Transcript { language: "ru".clone(), duration_ms: 20000, segments: Vec.new(), tokens: toks }
+    let cues = build_cues_from_transcript(tr, empty_analysis())
+    assert cues.len() == 2
+    assert cues[0].source == "Привет, как дела?"
+    assert cues[1].source == "Спасибо"
+    assert cues[0].end_ms <= cues[1].start_ms
+}
+
+test "segment fallback when tokens are absent" {
+    let segs: Vec<AsrSegment> = Vec.new()
+    segs.push(AsrSegment { start_ms: 100, end_ms: 1500, text: " Hello <i>world</i> ".clone(), no_speech_prob: 0.0 })
+    let tr: Transcript = Transcript { language: "en".clone(), duration_ms: 5000, segments: segs, tokens: Vec.new() }
+    let cues = build_cues_from_transcript(tr, empty_analysis())
+    assert cues.len() == 1
+    assert cues[0].source == "Hello world"
+}
+
+test "drop parsing and unknown ids keep lines" {
+    let drops = parse_drop_reply("{\"drop\":[{\"id\":2,\"kind\":\"song\",\"reason\":\"sung verse\"}]}")
+    assert drops.len() == 1
+    assert drops[0].id == 2
+    assert drops[0].kind == "song"
+    assert parse_drop_reply("not json").len() == 0
+}
+
+test "dangling lowercase cue merges into previous while uppercase stays separate" {
+    let cues: Vec<Cue> = Vec.new()
+    cues.push(new_cue(1, 0, 1000, "Какая разница,".clone()))
+    cues.push(new_cue(2, 1100, 2000, "дочь моя.".clone()))
+    cues.push(new_cue(3, 3000, 4000, "Прошу.".clone()))
+    let out = merge_dangling_cues(cues)
+    assert out.len() == 2
+    assert out[0].source == "Какая разница, дочь моя."
+    assert out[0].end_ms == 2000
+    assert out[1].source == "Прошу."
+}
+
+test "repetition loop guard drops loops but keeps a few normal repeats" {
+    let cues: Vec<Cue> = Vec.new()
+    for i in 0..5u64 {
+        cues.push(new_cue(i + 1, i * 2000, i * 2000 + 1500, "А, да. Чуть-чуть.".clone()))
+    }
+    cues.push(new_cue(10, 20000, 21000, "Привет, Наташа.".clone()))
+    cues.push(new_cue(11, 30000, 31000, "Привет, Наташа.".clone()))
+    cues.push(new_cue(12, 40000, 41000, "Привет, Наташа.".clone()))
+    let out = drop_repetition_loops(cues)
+    let kept: u64 = 0
+    for c in out { if c.keep { kept += 1 } }
+    assert kept == 3
+    assert !out[0].keep
+    assert out[0].kind == "hallucination"
+    assert out[5].keep
+}
+
+test "asr windows merge close speech, pad into gaps, and never overlap" {
+    let speech: Vec<SpeechRegion> = Vec.new()
+    speech.push(SpeechRegion { start_ms: 10_000, end_ms: 12_000 })
+    speech.push(SpeechRegion { start_ms: 12_500, end_ms: 14_000 })
+    speech.push(SpeechRegion { start_ms: 16_000, end_ms: 20_000 })
+    speech.push(SpeechRegion { start_ms: 50_000, end_ms: 58_000 })
+    let a = AudioAnalysis {
+        duration_ms: 70_000,
+        speech,
+        diarization: Diarization { num_speakers: 0, turns: Vec.new() },
+        tags: Vec.new(),
+        warnings: Vec.new(),
+    }
+    let wins = build_asr_windows(a)
+    assert wins.len() == 3
+    assert wins[0].start_ms == 10_000
+    assert wins[0].end_ms == 14_300
+    assert wins[1].start_ms == 15_700
+    assert wins[1].end_ms == 20_300
+    assert wins[2].start_ms == 49_700
+    assert wins[2].end_ms == 58_000
+    assert wins[0].end_ms <= wins[1].start_ms
+    assert wins[1].end_ms <= wins[2].start_ms
+}
+
+test "transcript prefilter strips SDH tags and drops music-only cues" {
+    let cues: Vec<Cue> = Vec.new()
+    cues.push(new_cue(1, 0, 1000, "Hello [door slams] world".clone()))
+    cues.push(new_cue(2, 1000, 2000, "♪ ♪".clone()))
+    let filtered = prefilter_transcript_cues(cues, empty_analysis())
+    assert filtered[0].keep
+    assert filtered[0].source == "Hello world"
+    assert !filtered[1].keep
+    assert filtered[1].kind == "nonspeech"
+}

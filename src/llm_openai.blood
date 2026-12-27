@@ -1,0 +1,158 @@
+namespace subtitleme
+
+pub struct LlmConfig {
+    pub base_url: str,
+    pub model: str,
+    pub api_key: str,
+    pub key_env: str,
+    pub temperature: f64,
+    pub max_tokens: u64,
+    pub json_mode: bool,
+    pub timeout_seconds: u64,
+    pub max_retries: u64,
+}
+
+pub fn llm_config_from(cfg: Config) -> LlmConfig {
+    LlmConfig {
+        base_url: cfg.llm_base_url.clone(),
+        model: cfg.llm_model.clone(),
+        api_key: cfg.llm_key.clone(),
+        key_env: cfg.llm_key_env.clone(),
+        temperature: cfg.llm_temperature,
+        max_tokens: cfg.llm_max_tokens,
+        json_mode: cfg.llm_json_mode,
+        timeout_seconds: cfg.llm_timeout_seconds,
+        max_retries: cfg.llm_max_retries,
+    }
+}
+
+pub fn chat_endpoint(base_url: str) -> str {
+    let b: str = std.text.trim_end(base_url).clone()
+    if b.ends_with("/chat/completions") {
+        b
+    } else if b.ends_with("/v1") {
+        "$b/chat/completions".clone()
+    } else if b == "https://api.deepseek.com" || b == "https://api.deepseek.com/" {
+        "https://api.deepseek.com/chat/completions".clone()
+    } else {
+        "$b/v1/chat/completions".clone()
+    }
+}
+
+priv struct Attempt {
+    pub transport_ok: bool,
+    pub status: u16,
+    pub body: str,
+    pub error: str,
+    pub retry_after_s: u64,
+}
+
+fn do_http(cfg: LlmConfig, body: str) -> Attempt needs { http.Client } fails { LlmError } {
+    if cfg.api_key.len() == 0 {
+        fail LlmError { message: "missing API key: set ${cfg.key_env}" }
+    }
+    let url: str = chat_endpoint(cfg.base_url)
+    let req0: http.ClientRequest = http.ClientRequest.post(url)
+    let req1: http.ClientRequest = try { let r = req0.with_bearer(cfg.api_key)?; r.with_json_body(body) } catch {
+        _ => fail LlmError { message: "invalid API key for Authorization header" },
+    }
+    let total_ms: u64 = if cfg.timeout_seconds == 0 { 180_000u64 } else { cfg.timeout_seconds * 1000u64 }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 15_000u64,
+        headers_ms: 60_000u64,
+        total_ms,
+        idle_ms: 60_000u64,
+    }
+    let req: http.ClientRequest = req1.with_timeout(timeout).with_max_response_bytes(16u64 * 1024u64 * 1024u64)
+    let resp: http.ClientResponse = try { http.Client.execute(req)? } catch {
+        e => return Attempt { transport_ok: false, status: 0u16, body: "", error: "$e", retry_after_s: 0u64 },
+    }
+    let text: str = try { resp.text()? } catch { _ => std.text.from_utf8_lossy(resp.body.view_of()) }
+    Attempt { transport_ok: true, status: resp.status, body: text, error: "", retry_after_s: parse_retry_after(resp) }
+}
+
+priv fn parse_retry_after(resp: http.ClientResponse) -> u64 {
+    match resp.header("retry-after") {
+        .Some(v) => parse_digits(v) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+/// OpenAI-compatible chat completions layer. Preset: DeepSeek (see Config defaults).
+pub layer Llm.OpenAiCompat(cfg: LlmConfig): LlmBackend needs { http.Client, std.sys.Clock } {
+    fn complete(req: ChatRequest) -> ChatResponse fails { LlmError } {
+        if cfg.api_key.len() == 0 {
+            fail LlmError { message: "missing API key: set ${cfg.key_env} in the environment" }
+        }
+        let model_json: str = std.json.encode<str>(cfg.model.clone())
+        let msgs_json: str = std.json.encode<Vec<ChatMessage>>(req.messages.clone())
+        let json_part: str = if req.json_mode { ",\"response_format\":{\"type\":\"json_object\"}" } else { "" }
+        let body: str = "{\"model\":$model_json,\"messages\":$msgs_json,\"temperature\":${req.temperature},\"max_tokens\":${req.max_tokens},\"stream\":false$json_part}"
+        let max_tries: u64 = if cfg.max_retries + 1 < 1 { 1 } else { cfg.max_retries + 1 }
+        let attempt_no: u64 = 0
+        let last_error: str = "LLM request failed".clone()
+        while attempt_no < max_tries {
+            let at: Attempt = do_http(cfg, body)?
+            if !at.transport_ok {
+                last_error = "LLM transport error: ${at.error}"
+            } else if at.status == 429u16 || at.status >= 500u16 {
+                last_error = "LLM HTTP ${at.status}: ${api_error_message(at.body)}"
+                let ra: u64 = at.retry_after_s
+                let backoff_s: u64 = if ra > 0 { if ra > 60 { 60 } else { ra } } else { retry_delay(attempt_no) }
+                if attempt_no + 1 < max_tries {
+                    std.time.sleep(std.time.millis((backoff_s * 1000u64).to_i64()))
+                }
+            } else if at.status < 200u16 || at.status >= 300u16 {
+                fail LlmError { message: "LLM HTTP ${at.status}: ${api_error_message(at.body)}" }
+            } else {
+                return parse_completion(at.body)?
+            }
+            attempt_no += 1
+        }
+        fail LlmError { message: last_error }
+    }
+}
+
+priv fn retry_delay(attempt_no: u64) -> u64 {
+    if attempt_no == 0 { 1 } else if attempt_no == 1 { 2 } else if attempt_no == 2 { 4 } else if attempt_no == 3 { 8 } else { 15 }
+}
+
+priv fn api_error_message(body: str) -> str {
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let err_opt: Option<std.json.Cursor> = try { c.get_field("error")? } catch { _ => .None }
+    match err_opt {
+        .Some(e) => {
+            let msg: str = try { e.str_or("message", "")? } catch { _ => "" }
+            if msg.len() > 0 { return msg }
+            try { e.as_str()? } catch { _ => body[..if body.len() > 300 { 300 } else { body.len() }].clone() }
+        },
+        .None => body[..if body.len() > 300 { 300 } else { body.len() }].clone(),
+    }
+}
+
+pub fn parse_completion(body: str) -> ChatResponse fails { LlmError } {
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let err_opt: Option<std.json.Cursor> = try { c.get_field("error")? } catch { _ => .None }
+    if err_opt.is_some() {
+        fail LlmError { message: "LLM API error: ${api_error_message(body)}" }
+    }
+    let choices: std.json.Cursor = try { c.field("choices")? } catch { _ => fail LlmError { message: "LLM response has no choices" } }
+    let first: std.json.Cursor = try { choices.index(0u64)? } catch { _ => fail LlmError { message: "LLM response returned no choices" } }
+    let message: std.json.Cursor = try { first.field("message")? } catch { _ => fail LlmError { message: "LLM choice has no message" } }
+    let content: str = try { message.str_or("content", "")? } catch { _ => "" }
+    let finish: str = try { first.str_or("finish_reason", "")? } catch { _ => "" }
+    let prompt_tokens: u64 = 0
+    let completion_tokens: u64 = 0
+    let usage_opt: Option<std.json.Cursor> = try { c.get_field("usage")? } catch { _ => .None }
+    match usage_opt {
+        .Some(u) => {
+            prompt_tokens = try { u.u64_or("prompt_tokens", 0)? } catch { _ => 0 }
+            completion_tokens = try { u.u64_or("completion_tokens", 0)? } catch { _ => 0 }
+        },
+        .None => (),
+    }
+    if content.len == 0 && finish != "length" {
+        fail LlmError { message: "LLM returned empty content (finish_reason=$finish)" }
+    }
+    ChatResponse { content, finish_reason: finish, prompt_tokens, completion_tokens }
+}

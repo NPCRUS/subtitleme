@@ -1,0 +1,277 @@
+namespace subtitleme
+
+pub const TRANSLATE_PROMPT_VERSION: str = "translate-v3"
+
+@derive(std.Json)
+pub struct TranslationItem {
+    pub id: u64,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct TranslationDoc {
+    pub translations: Vec<TranslationItem>,
+}
+
+pub fn translate_system_prompt(target_lang: str, context_json: str, brief_json: str) -> str {
+    let p: str = std.text.with_capacity(context_json.len + brief_json.len + 2048)
+    p.push("You are a professional subtitle translator. Translate the EXISTING subtitle cues supplied by the user into ")
+    p.push(lang_display(target_lang))
+    p.push(" ($target_lang).\n\nYou will receive:\n- a source-side context JSON (characters, glossary, translation notes; it may be sectioned);\n- a target-language brief JSON (authoritative decisions for names, voices, address forms, formality, glossary);\n- a JSON array of source cues: [{\"id\":<cue id>,\"text\":\"<source subtitle text>\"}].\n\nReturn ONE JSON object and nothing else: {\"translations\":[{\"id\":<cue id>,\"text\":\"<translation>\"}]}\n\nTranslation rules:\n- Translate every cue exactly once, keeping its id. Do not merge, split, reorder, omit, or add cues. Translate ALL cue text without filtering: spoken dialogue, SDH descriptions in brackets/parentheses, song lyrics, musical notes, on-screen signs, speaker labels and formatting are all part of the subtitle file and must be translated.\n- Preserve the source's annotation conventions: keep brackets/parentheses around SDH descriptions, keep ♪/♫ note symbols around lyrics, keep dash-led multi-speaker structure (- line one / - line two), keep speaker labels (e.g. NAME:) when present. Translate the words inside or alongside those markers naturally.\n- Translate meaning, tone, subtext, humor, irony, register and character voice — not word-for-word. Follow the target brief strictly for names, register, formality, pronouns/address forms, gender agreement, and glossary terms across dialogue and annotations alike.\n- Use natural, idiomatic, concise target-language subtitle phrasing. Prefer wording that fits two lines; do not sacrifice essential meaning for brevity.\n- Do not add extra speaker names, notes, explanations, quotation marks around the whole line, or the source text. Do not censor beyond what the target brief specifies.\n- Return `text` on one line unless the source cue has dash-led dialogue lines (\"- Hello\\n- Hi\"); in that case keep the same number of dash-led lines, each translated on its own line starting with \"- \" (never put two dash-led speakers on one line and never leave a dash alone on a line). Do not wrap ordinary lines manually.\n\nSource context JSON:\n")
+    p.push(context_json)
+    p.push("\n\nTarget brief JSON:\n")
+    p.push(brief_json)
+    p.push("\n")
+    p
+}
+
+@derive(std.Json)
+struct CueInput {
+    id: u64,
+    text: str,
+}
+
+fn source_lang_label(source_lang: str) -> str {
+    if source_lang.len() == 0 || source_lang == "und" || source_lang == "auto" {
+        "auto-detect from the subtitle text".clone()
+    } else {
+        "${lang_display(source_lang)} ($source_lang)".clone()
+    }
+}
+
+pub fn translate_user_prompt(chunk: Vec<Cue>, previous: Vec<Cue>, source_lang: str, target_lang: str) -> str {
+    let u: str = std.text.with_capacity(chunk.len() * 180 + 1536)
+    u.push("Source language: ")
+    u.push(source_lang_label(source_lang))
+    u.push("; target language: ")
+    u.push(lang_display(target_lang))
+    u.push(".\n")
+    if previous.len() > 0 {
+        u.push("\nImmediately preceding translated cues (continuity context only; do NOT translate or repeat them):\n")
+        for c in previous {
+            u.push("[")
+            std.text.push_u64(mut u, c.id)
+            u.push("] ")
+            u.push(c.target)
+            u.push("\n")
+        }
+    }
+    let inputs: Vec<CueInput> = Vec.new()
+    for c in chunk {
+        inputs.push(CueInput { id: c.id, text: c.source.clone() })
+    }
+    let js: str = std.json.encode<Vec<CueInput>>(inputs)
+    u.push("\nTranslate these cues (JSON array of {id, text}):\n")
+    u.push(js)
+    u.push("\n")
+    u
+}
+
+/// Splits kept cues into contiguous chunks under a character budget and cue cap.
+pub fn chunk_cues(cues: Vec<Cue>, max_chars: u64) -> Vec<Vec<Cue>> {
+    let chunks: Vec<Vec<Cue>> = Vec.new()
+    let cur: Vec<Cue> = Vec.new()
+    let cur_chars: u64 = 0
+    let limit: u64 = if max_chars < 500 { 500 } else { max_chars }
+    for c in cues {
+        if !c.keep { continue }
+        let clen: u64 = c.source.len() + 32u64
+        if cur.len() >= 50 || (cur.len() > 0 && cur_chars + clen > limit) {
+            chunks.push(cur.clone())
+            cur.clear()
+            cur_chars = 0
+        }
+        cur.push(c.clone())
+        cur_chars += clen
+    }
+    if cur.len() > 0 { chunks.push(cur) }
+    chunks
+}
+
+pub struct ParsedTranslations {
+    pub ok: bool,
+    pub items: Vec<TranslationItem>,
+    pub error: str,
+}
+
+/// Parses {translations:[{id,text}]} without trusting the model.
+pub fn parse_translation_reply(raw: str) -> ParsedTranslations {
+    let js: str = match extract_json_block(raw) {
+        .Some(v) => v,
+        .None => return ParsedTranslations { ok: false, items: Vec.new(), error: "reply contained no JSON object".clone() },
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(js)
+    let tr_opt: Option<std.json.Cursor> = try { c.get_field("translations")? } catch { _ => .None }
+    let arr: std.json.Cursor = match tr_opt {
+        .Some(a) => a,
+        .None => return ParsedTranslations { ok: false, items: Vec.new(), error: "missing 'translations' array".clone() },
+    }
+    let items: Vec<TranslationItem> = Vec.new()
+    let mut_loop: bool = true
+    while mut_loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match next {
+            .Some(el) => {
+                let id_opt: Option<u64> = try { el.opt_u64("id")? } catch { _ => .None }
+                let text_opt: Option<str> = try { el.opt_str("text")? } catch { _ => .None }
+                match (id_opt, text_opt) {
+                    (.Some(id), .Some(text)) => items.push(TranslationItem { id, text }),
+                    _ => return ParsedTranslations { ok: false, items: Vec.new(), error: "a translation item lacks numeric id or string text".clone() },
+                }
+            },
+            .None => mut_loop = false,
+        }
+    }
+    ParsedTranslations { ok: true, items, error: "".clone() }
+}
+
+/// Checks that the reply covers every cue id exactly once with non-empty text.
+pub fn validate_translation_items(chunk: Vec<Cue>, parsed: ParsedTranslations) -> str {
+    if !parsed.ok { return parsed.error.clone() }
+    if parsed.items.len() != chunk.len() {
+        return "expected ${chunk.len()} translations, got ${parsed.items.len()}"
+    }
+    for c in chunk {
+        let found: bool = false
+        let nonempty: bool = false
+        for it in parsed.items {
+            if it.id == c.id {
+                found = true
+                if std.text.trim(it.text).len() > 0 { nonempty = true }
+            }
+        }
+        if !found { return "missing translation for cue ${c.id}" }
+        if !nonempty { return "empty translation for cue ${c.id}" }
+    }
+    for it in parsed.items {
+        let known: bool = false
+        for c in chunk {
+            if c.id == it.id { known = true }
+        }
+        if !known { return "unexpected translation id ${it.id}" }
+    }
+    // Preserve dash-led multi-speaker layout: N dash-led source lines must stay N dash-led target lines.
+    for c in chunk {
+        let want_n: u64 = count_dash_lines(c.source.clone())
+        if want_n >= 2 {
+            let got_text: str = lookup_translation(parsed.items.clone(), c.id)
+            let got_n: u64 = count_dash_lines(got_text.clone())
+            let each_ok: bool = dash_lines_ok(got_text.clone(), want_n)
+            if got_n != want_n || !each_ok {
+                return "cue ${c.id}: translated text must have exactly $want_n lines, each starting with '- ' (one per source dash-led line)"
+            }
+        }
+    }
+    ""
+}
+
+fn count_dash_lines(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.split("\n") {
+        let t: str = std.text.trim(line.clone()).clone()
+        if t.len() > 0 && (t.starts_with("-") || t.starts_with("–") || t.starts_with("—")) { n += 1 }
+    }
+    n
+}
+
+fn dash_lines_ok(text: str, want_n: u64) -> bool {
+    let lines: Vec<str> = text.split("\n")
+    if lines.len() != want_n { return false }
+    for line in lines {
+        let t: str = std.text.trim(line.clone()).clone()
+        if !(t.starts_with("-") || t.starts_with("–") || t.starts_with("—")) { return false }
+        // Reject inline " - second line" packed onto the same line.
+        if t.len() > 2 && (t.contains(" - ") || t.contains(" – ") || t.contains(" — ")) { return false }
+    }
+    true
+}
+
+/// Translates one chunk with one schema-repair retry. Returns items in reply order.
+pub fn translate_chunk(chunk: Vec<Cue>, previous: Vec<Cue>, context_json: str, brief_json: str,
+                       source_lang: str, target_lang: str, cfg: Config) -> Vec<TranslationItem> needs { LlmBackend } fails { AppError } {
+    let system: str = translate_system_prompt(target_lang, context_json, brief_json)
+    let user: str = translate_user_prompt(chunk, previous, source_lang, target_lang)
+    let base_msgs: Vec<ChatMessage> = Vec.new()
+    base_msgs.push(system_msg(system))
+    base_msgs.push(user_msg(user))
+    let feedback: str = "".clone()
+    let attempt: u64 = 0
+    while attempt < 2 {
+        let msgs: Vec<ChatMessage> = base_msgs.clone()
+        if attempt > 0 {
+            msgs.push(system_msg("Your previous reply was invalid: $feedback. Reply again with ONLY the corrected JSON object {\"translations\":[{\"id\":...,\"text\":\"...\"}]} covering every requested id exactly once."))
+        }
+        let req: ChatRequest = ChatRequest {
+            messages: msgs,
+            temperature: cfg.llm_temperature,
+            max_tokens: cfg.llm_max_tokens,
+            json_mode: cfg.llm_json_mode,
+        }
+        let resp: ChatResponse = try { LlmBackend.complete(req)? } catch {
+            e => fail AppError { message: "translation request failed: ${e.message}" },
+        }
+        if resp.finish_reason == "length" {
+            fail AppError { message: "translation reply was truncated (finish_reason=length); lower [llm] max_chunk_chars or raise max_tokens" }
+        }
+        let parsed: ParsedTranslations = parse_translation_reply(resp.content)
+        let err: str = validate_translation_items(chunk, parsed)
+        if err.len() == 0 {
+            return parsed.items
+        }
+        feedback = err
+        attempt += 1
+    }
+    fail AppError { message: "translation reply failed validation after retry: $feedback" }
+}
+
+/// Translates all kept cues in chunks and writes targets into the cue list.
+pub fn translate_cues(cues: Vec<Cue>, context_json: str, brief_json: str, source_lang: str, target_lang: str, cfg: Config) -> Vec<Cue> needs { LlmBackend } fails { AppError } {
+    let chunks: Vec<Vec<Cue>> = chunk_cues(cues.clone(), cfg.llm_max_chunk_chars)
+    let all: Vec<TranslationItem> = Vec.new()
+    let previous: Vec<Cue> = Vec.new()
+    for chunk in chunks {
+        let items: Vec<TranslationItem> = translate_chunk(chunk.clone(), previous.clone(), context_json, brief_json, source_lang, target_lang, cfg)?
+        for it in items {
+            all.push(TranslationItem { id: it.id, text: it.text.clone() })
+        }
+        // Keep the last 6 translated cues as continuity context for the next chunk.
+        previous.clear()
+        for c in chunk {
+            let t: str = lookup_translation(all, c.id)
+            let pc: Cue = c.clone()
+            pc.target = t
+            previous.push(pc)
+        }
+        if previous.len() > 6 {
+            let start: u64 = previous.len() - 6
+            previous = previous.slice(start, previous.len())
+        }
+    }
+    let out: Vec<Cue> = Vec.new()
+    for c in cues {
+        let nc: Cue = c.clone()
+        let t: str = lookup_translation(all, c.id)
+        if t.len() > 0 { nc.target = t }
+        out.push(nc)
+    }
+    out
+}
+
+pub fn lookup_translation(items: Vec<TranslationItem>, id: u64) -> str {
+    for it in items {
+        if it.id == id { return it.text.clone() }
+    }
+    "".clone()
+}
+
+/// Applies precomputed translations (e.g. sample-only dry run) to cues that have ids.
+pub fn apply_translations(cues: Vec<Cue>, items: Vec<TranslationItem>) -> Vec<Cue> {
+    let out: Vec<Cue> = Vec.new()
+    for c in cues {
+        let nc: Cue = c.clone()
+        let t: str = lookup_translation(items, c.id)
+        if t.len() > 0 { nc.target = t }
+        out.push(nc)
+    }
+    out
+}

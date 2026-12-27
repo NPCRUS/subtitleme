@@ -1,0 +1,162 @@
+namespace subtitleme
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    let cfg: Config = try {
+        parse_args(args)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("subtitleme: ${e.message}")
+            return 2
+        },
+    }
+    match cfg.command {
+        "help" => {
+            std.sys.Stdio.write_out(std.bytes.of_str(help_text())) ?? return 1
+            return 0
+        },
+        "version" => {
+            std.sys.Stdio.eprintln("subtitleme $VERSION")
+            return 0
+        },
+        "doctor" => return run_doctor(cfg),
+        "generate" => return provide { NativeAudio } { dispatch_generate(cfg) },
+        "translate" => return dispatch_translate(cfg),
+        "mux" => return dispatch_mux(cfg),
+        _ => {
+            std.sys.Stdio.eprintln("subtitleme: unsupported command")
+            return 2
+        },
+    }
+}
+
+fn dispatch_generate(cfg: Config) -> u8 needs { std.sys.Host, NativeAudio } {
+    if cfg.audio_provider != "native" {
+        std.sys.Stdio.eprintln("subtitleme: unknown [audio] provider '${cfg.audio_provider}' (available: native)")
+        return 2
+    }
+    if cfg.llm_provider != "openai_compatible" {
+        std.sys.Stdio.eprintln("subtitleme: unknown [llm] provider '${cfg.llm_provider}' (available: openai_compatible)")
+        return 2
+    }
+    if preflight_generate(cfg.clone()) is .Some(msg) {
+        std.sys.Stdio.eprintln("subtitleme: $msg")
+        return 2
+    }
+    let llm_cfg: LlmConfig = llm_config_from(cfg.clone())
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let result: Result<(), AppError> = provide { std.mem.Arena, http.DnsLookup, http.ClientFetch(fetch_cfg), Llm.OpenAiCompat(llm_cfg), AudioIntel.Native } {
+        if cfg.dry_run {
+            try { run_generate_preview(cfg.clone())?; .Ok(()) } catch { e => .Err(e) }
+        } else {
+            try { run_generate(cfg.clone())?; .Ok(()) } catch { e => .Err(e) }
+        }
+    }
+    report_result(result)
+}
+
+fn dispatch_translate(cfg: Config) -> u8 needs { std.sys.Host } {
+    if cfg.llm_provider != "openai_compatible" {
+        std.sys.Stdio.eprintln("subtitleme: unknown [llm] provider '${cfg.llm_provider}' (available: openai_compatible)")
+        return 2
+    }
+    if preflight_translate(cfg.clone()) is .Some(msg) {
+        std.sys.Stdio.eprintln("subtitleme: $msg")
+        return 2
+    }
+    let llm_cfg: LlmConfig = llm_config_from(cfg.clone())
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    // Deliberately no NativeAudio/AudioIntel/Arena here: translate must not depend on audio.
+    let result: Result<(), AppError> = provide { http.DnsLookup, http.ClientFetch(fetch_cfg), Llm.OpenAiCompat(llm_cfg) } {
+        try { run_translate(cfg.clone())?; .Ok(()) } catch { e => .Err(e) }
+    }
+    report_result(result)
+}
+
+fn dispatch_mux(cfg: Config) -> u8 needs { std.sys.Host } {
+    let result: Result<(), AppError> = try {
+        run_mux(cfg.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    report_result(result)
+}
+
+priv fn report_result(result: Result<(), AppError>) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("subtitleme: ${e.message}")
+            1
+        },
+    }
+}
+
+pub fn run_doctor(cfg: Config) -> u8 needs { std.sys.Host } {
+    let bad: u64 = 0
+    std.sys.Stdio.eprintln("SubtitleMe doctor ($VERSION)")
+    let items: Vec<(str, str, str)> = [
+        ("ffmpeg".clone(), "ffmpeg".clone(), "-version".clone()),
+        ("ffprobe".clone(), "ffprobe".clone(), "-version".clone()),
+        ("mkvmerge".clone(), "mkvmerge".clone(), "--version".clone()),
+    ]
+    for it in items {
+        let varg: Vec<str> = Vec.new()
+        varg.push(it.2.clone())
+        let r: ToolResult = run_tool(it.1.clone(), varg)
+        if r.ok {
+            std.sys.Stdio.eprintln("  ok      ${it.0}")
+        } else {
+            std.sys.Stdio.eprintln("  MISSING ${it.0} (${std.text.trim(r.stderr)})")
+            bad += 1
+        }
+    }
+    let files: Vec<(str, str)> = [
+        ("whisper model".clone(), cfg.whisper_model.clone()),
+        ("silero vad".clone(), cfg.vad_model.clone()),
+        ("diarization segmentation".clone(), cfg.seg_model.clone()),
+        ("speaker embedding".clone(), cfg.emb_model.clone()),
+        ("audio tagging model".clone(), cfg.tag_model.clone()),
+        ("audio tagging labels".clone(), cfg.tag_labels.clone()),
+        ("shared libsherpa-onnx".clone(), resource_path("vendor/audio/shared/lib/libsherpa-onnx-c-api.so")),
+        ("shared libonnxruntime".clone(), resource_path("vendor/audio/shared/lib/libonnxruntime.so")),
+    ]
+    for f in files {
+        if path_exists(f.1.clone()) {
+            std.sys.Stdio.eprintln("  ok      ${f.0}")
+        } else {
+            std.sys.Stdio.eprintln("  MISSING ${f.0}: ${f.1}")
+            bad += 1
+        }
+    }
+    if cfg.llm_key.len() > 0 {
+        std.sys.Stdio.eprintln("  ok      ${cfg.llm_key_env} is set")
+    } else {
+        std.sys.Stdio.eprintln("  MISSING ${cfg.llm_key_env} (export your DeepSeek API key; mux does not need it)")
+        bad += 1
+    }
+    std.sys.Stdio.eprintln("  info    llm: ${cfg.llm_base_url} model ${cfg.llm_model}")
+    std.sys.Stdio.eprintln("  info    audio provider: ${cfg.audio_provider}")
+    std.sys.Stdio.eprintln("  info    commands: generate (audio -> source SRT), translate (existing SRT -> target SRT), mux (SRT -> MKV)")
+    if cfg.config_file.len() > 0 && path_exists(cfg.config_file.clone()) {
+        std.sys.Stdio.eprintln("  info    config: ${cfg.config_file}")
+    } else {
+        std.sys.Stdio.eprintln("  info    config: defaults (no ${cfg.config_file})")
+    }
+    if bad == 0 {
+        std.sys.Stdio.eprintln("doctor: all checks passed")
+        0
+    } else {
+        std.sys.Stdio.eprintln("doctor: $bad check(s) need attention")
+        1
+    }
+}
+
+fn resource_path(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home: str = std.sys.Env.var("SUBTITLEME_HOME") ?? ".".clone()
+    if home == "." { return path.clone() }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    if exists { return path.clone() }
+    join_path(home, path)
+}

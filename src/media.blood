@@ -1,0 +1,132 @@
+namespace subtitleme
+
+pub struct StreamInfo {
+    pub index: u64,
+    pub codec_type: str,
+    pub codec: str,
+    pub language: str,
+    pub title: str,
+    pub is_default: bool,
+    pub forced: bool,
+    pub channels: u64,
+}
+
+pub struct MediaInfo {
+    pub duration_ms: u64,
+    pub total_streams: u64,
+    pub audio: Vec<StreamInfo>,
+    pub subtitles: Vec<StreamInfo>,
+}
+
+pub fn is_text_subtitle(codec: str) -> bool {
+    let c: str = codec.clone()
+    c == "subrip" || c == "srt" || c == "ass" || c == "ssa" || c == "webvtt" || c == "text" || c == "mov_text"
+}
+
+pub fn probe_media(input: str) -> MediaInfo needs { std.sys.Process } fails { AppError } {
+    let args: Vec<str> = ["-v".clone(), "error".clone(), "-print_format".clone(), "json".clone(), "-show_format".clone(), "-show_streams".clone(), input.clone()]
+    let r: ToolResult = run_tool("ffprobe", args)
+    if !r.ok { fail AppError { message: "ffprobe failed: ${std.text.trim(r.stderr)}" } }
+    parse_probe(r.stdout)?
+}
+
+pub fn parse_probe(text: str) -> MediaInfo fails { AppError } {
+    let root: std.json.Cursor = std.json.Cursor.new(text)
+    let fmt: std.json.Cursor = try { root.field("format")? } catch { _ => fail AppError { message: "ffprobe output has no format" } }
+    let dur_s: str = try { fmt.str_or("duration", "0")? } catch { _ => "0".clone() }
+    let dur_sec: f64 = try { std.num.parse_f64(dur_s)? } catch { _ => 0.0 }
+    let duration_ms: u64 = (dur_sec * 1000.0 + 0.5).to_u64()
+    let arr: std.json.Cursor = try { root.field("streams")? } catch { _ => fail AppError { message: "ffprobe output has no streams" } }
+    let audio: Vec<StreamInfo> = Vec.new()
+    let subs: Vec<StreamInfo> = Vec.new()
+    let total: u64 = 0
+    let more: bool = true
+    while more {
+        let nxt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { _ => .None }
+        match nxt {
+            .Some(el) => {
+                total += 1
+                let info: StreamInfo = parse_stream(el)
+                if info.codec_type == "audio" { audio.push(info) }
+                else if info.codec_type == "subtitle" { subs.push(info) }
+            },
+            .None => more = false,
+        }
+    }
+    MediaInfo { duration_ms, total_streams: total, audio, subtitles: subs }
+}
+
+priv fn parse_stream(el: std.json.Cursor) -> StreamInfo {
+    let index: u64 = try { el.u64_or("index", 0)? } catch { _ => 0 }
+    let codec_type: str = try { el.str_or("codec_type", "")? } catch { _ => "".clone() }
+    let codec: str = try { el.str_or("codec_name", "")? } catch { _ => "".clone() }
+    let channels: u64 = try { el.u64_or("channels", 0)? } catch { _ => 0 }
+    let tags_opt: Option<std.json.Cursor> = try { el.get_field("tags")? } catch { _ => .None }
+    let language: str = match tags_opt {
+        .Some(t) => try { t.str_or("language", "")? } catch { _ => "".clone() },
+        .None => "".clone(),
+    }
+    let title: str = match tags_opt {
+        .Some(t) => try { t.str_or("title", "")? } catch { _ => "".clone() },
+        .None => "".clone(),
+    }
+    let disp_opt: Option<std.json.Cursor> = try { el.get_field("disposition")? } catch { _ => .None }
+    let mut_is_default: bool = false
+    let mut_forced: bool = false
+    match disp_opt {
+        .Some(d) => {
+            mut_is_default = (try { d.u64_or("default", 0)? } catch { _ => 0 }) > 0
+            mut_forced = (try { d.u64_or("forced", 0)? } catch { _ => 0 }) > 0
+        },
+        .None => (),
+    }
+    StreamInfo { index, codec_type, codec, language: parse_iso_lang(language), title, is_default: mut_is_default, forced: mut_forced, channels }
+}
+
+/// Selects the audio stream: explicit index/language, else default, else 6-channel, else first.
+pub fn select_audio(cfg: Config, info: MediaInfo) -> StreamInfo fails { AppError } {
+    match cfg.audio {
+        .Some(spec) => {
+            for a in info.audio {
+                if parse_digits(spec) is .Some(n) && a.index == n { return a.clone() }
+                if parse_iso_lang(spec) == a.language { return a.clone() }
+            }
+            fail AppError { message: "no audio stream matches --audio '$spec'" }
+        },
+        .None => {
+            for a in info.audio {
+                if a.is_default { return a.clone() }
+            }
+            for a in info.audio {
+                if a.channels >= 6 { return a.clone() }
+            }
+            for a in info.audio {
+                return a.clone()
+            }
+            fail AppError { message: "input has no audio stream" }
+        },
+    }
+}
+
+/// Extracts 16 kHz mono PCM16 WAV for the selected audio stream.
+pub fn extract_audio_wav(input: str, stream: StreamInfo, wav_path: str) -> () needs { std.sys.Process } fails { AppError } {
+    let map: str = "0:${stream.index}".clone()
+    let args: Vec<str> = ["-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(), "-i".clone(), input.clone(), "-map".clone(), map.clone(), "-vn".clone(), "-sn".clone(), "-dn".clone(), "-ac".clone(), "1".clone(), "-ar".clone(), "16000".clone(), "-c:a".clone(), "pcm_s16le".clone(), wav_path.clone()]
+    let r: ToolResult = run_tool("ffmpeg", args)
+    if !r.ok { fail AppError { message: "audio extraction failed: ${std.text.trim(r.stderr)}" } }
+}
+
+/// Extracts one embedded subtitle stream from a container to SRT using ffmpeg (format conversion only).
+pub fn extract_embedded_srt(input: str, stream_index: u64, srt_path: str) -> () needs { std.sys.Process } fails { AppError } {
+    let map: str = "0:$stream_index".clone()
+    let args: Vec<str> = ["-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(), "-i".clone(), input.clone(), "-map".clone(), map.clone(), "-c:s".clone(), "srt".clone(), srt_path.clone()]
+    let r: ToolResult = run_tool("ffmpeg", args)
+    if !r.ok { fail AppError { message: "embedded subtitle extraction failed: ${std.text.trim(r.stderr)}" } }
+}
+
+/// Converts an ASS/SSA/VTT file to SRT using ffmpeg (format conversion only).
+pub fn convert_subtitle_to_srt(input: str, srt_path: str) -> () needs { std.sys.Process } fails { AppError } {
+    let args: Vec<str> = ["-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(), "-i".clone(), input.clone(), "-c:s".clone(), "srt".clone(), srt_path.clone()]
+    let r: ToolResult = run_tool("ffmpeg", args)
+    if !r.ok { fail AppError { message: "subtitle conversion failed: ${std.text.trim(r.stderr)}" } }
+}
