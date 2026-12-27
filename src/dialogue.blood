@@ -334,7 +334,7 @@ pub fn drop_repetition_loops(cues: Vec<Cue>) -> Vec<Cue> {
     let flags: Vec<bool> = Vec.filled(n, false)
     let reasons: Vec<str> = Vec.filled(n, "".clone())
     for i in 0..n {
-        if !cues[i].keep || keys[i].len() < 8 { continue }
+        if !cues[i].keep || !repeat_key_is_loopable(keys[i].clone()) { continue }
         let mut_count: u64 = 0
         let mut_first: u64 = u64.MAX
         let mut_last: u64 = 0
@@ -362,6 +362,24 @@ pub fn drop_repetition_loops(cues: Vec<Cue>) -> Vec<Cue> {
         out.push(c)
     }
     out
+}
+
+/// Loop candidates must be multi-word/long lines: short vocatives/chants like "Наташа!" or
+/// "Горько!" are legitimate repeated dialogue, not Whisper repetition artifacts.
+fn repeat_key_is_loopable(key: str) -> bool {
+    let chars: u64 = 0
+    let words: u64 = 0
+    let in_word: bool = false
+    for c in key.chars() {
+        chars += 1
+        if c == 32 {
+            if in_word { words += 1; in_word = false }
+        } else {
+            in_word = true
+        }
+    }
+    if in_word { words += 1 }
+    chars >= 12u64 && words >= 3u64
 }
 
 priv fn norm_repeat_key(raw: str) -> str {

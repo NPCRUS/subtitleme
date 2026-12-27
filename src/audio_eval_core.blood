@@ -8,6 +8,8 @@ struct AudioEvalArgs {
     out_srt: str,
     work_dir: str,
     from: str,
+    initial_prompt: str,
+    whisper_model: str,
 }
 
 fn parse_audio_eval_args(args: Vec<str>) -> Result<AudioEvalArgs, str> {
@@ -15,13 +17,19 @@ fn parse_audio_eval_args(args: Vec<str>) -> Result<AudioEvalArgs, str> {
     let out_srt: str = "".clone()
     let work_dir: str = "".clone()
     let from: str = "ru".clone()
+    let initial_prompt: str = "".clone()
+    let whisper_model: str = "".clone()
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--out" || a == "-o" || a == "--work-dir" || a == "--from" {
+        if a == "--out" || a == "-o" || a == "--work-dir" || a == "--from" || a == "--initial-prompt" || a == "--whisper-model" {
             if i + 1 >= args.len() { return .Err("missing value for $a".clone()) }
             let v: str = args[i + 1].clone()
-            if a == "--out" || a == "-o" { out_srt = v } else if a == "--work-dir" { work_dir = v } else { from = v }
+            if a == "--out" || a == "-o" { out_srt = v }
+            else if a == "--work-dir" { work_dir = v }
+            else if a == "--from" { from = v }
+            else if a == "--initial-prompt" { initial_prompt = v }
+            else { whisper_model = v }
             i += 2
         } else if a.starts_with("-") {
             return .Err("unknown option: $a".clone())
@@ -35,7 +43,7 @@ fn parse_audio_eval_args(args: Vec<str>) -> Result<AudioEvalArgs, str> {
     if wav.len() == 0 { return .Err("usage: audio-eval <input.wav> --from <lang> --out <out.srt> --work-dir <dir>".clone()) }
     if out_srt.len() == 0 { return .Err("missing --out <out.srt>".clone()) }
     if work_dir.len() == 0 { return .Err("missing --work-dir <dir>".clone()) }
-    .Ok(AudioEvalArgs { wav, out_srt, work_dir, from })
+    .Ok(AudioEvalArgs { wav, out_srt, work_dir, from, initial_prompt, whisper_model })
 }
 
 priv fn run_audio_eval(a: AudioEvalArgs) -> () needs { AudioIntel, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
@@ -46,6 +54,8 @@ priv fn run_audio_eval(a: AudioEvalArgs) -> () needs { AudioIntel, std.sys.Fs, s
 
     let cfg: Config = default_config()
     cfg.from = .Some(parse_iso_lang(a.from.clone()))
+    if a.initial_prompt.len() > 0 { cfg.initial_prompt = a.initial_prompt.clone() }
+    if a.whisper_model.len() > 0 { cfg.whisper_model = a.whisper_model.clone() }
 
     let analysis_path: str = join_path(a.work_dir.clone(), "analysis.json")
     std.sys.Stdio.eprintln("audio-eval: analyzing ${file_name(a.wav.clone())}...")

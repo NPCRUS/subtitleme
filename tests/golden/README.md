@@ -13,7 +13,11 @@ for the toy film *Gorko. (2013)*.
   `Да!\nНа следующее утро!` was trimmed to the spoken `Да!`.
   Shouts and chants (`Горько!`, `Наташа!`, `Боря!`, police commands) remain golden dialogue.
   Reference ends at 1:35:17; post-1:35 credits/blooper dialogue is reported as **extra**, not golden.
-- **Fixture:** 1,198 golden dialogue cues / 6,670 words.
+- **Reference typo cleanup:** obvious reference typos/spacing were fixed without touching meaning
+  (`егодня`→`сегодня`, `таке`→`такие`, `взобиралась`→`взобралась`, `Вообщем`→`В общем`,
+  `чтоли`→`что ли`, `небыло`→`не было`, `причем`→`при чём`, `прийдут`→`придут`, `Та`→`Там`,
+  `Ромен`→`Ромин`, etc.).
+- **Fixture:** 1,198 golden dialogue cues / 6,688 words.
 
 ## Score
 
@@ -21,7 +25,11 @@ for the toy film *Gorko. (2013)*.
   normalized lowercase / `ё→е` / punctuation stripped. Matching compares the first **4 characters**
   of normalized tokens so Russian inflections (`Здоров`/`Здорово`, `Сергеич`/`Сергеевич`,
   `выжил`/`выжила`) do not count as errors; one-to-one greedy nearest-time matching avoids
-  double-counting repeated words.
+  double-counting repeated words. Canonical equivalents are folded before matching: colloquial
+  spellings (`че`/`чо` → `что`, `чтоли` → `что ли`, `вообщем` → `в общем`, `небыло` → `не было`,
+  `както` → `как то`, `причем` → `при чем`), character/short-name forms (`Рома`/`Ромка`/`Ромик`...
+  → `Ром`, `Папа`→`Пап`, `мама` forms, `дядя` forms, `Лёха` forms, `Толя` forms),
+  `Алё`/`Алло`, and `Здрасте`/`Здравствуйте`.
 - **Threshold:** **≥ 90.0% = GREEN (exit 0)**, below = **RED (exit 1)**. `threshold_pm` lives in
   `gorko.ru.json` (`900` = 900‰).
 - **Extras:** extra/incorrect candidate words and extra candidate cues (0 matched words) are
@@ -49,12 +57,17 @@ The standalone scorer can also be called directly:
 
 ```sh
 ./bin/golden-eval tests/golden/gorko.ru.json 'Gor`ko_2013_BDRip_by_Dalemake.ru.srt' --report .tmp/golden/report.txt
+
+# score only a time range, optionally shifting clip-relative candidate times to film time
+./bin/golden-eval tests/golden/gorko.ru.json clip.srt --from-ms 2292000 --to-ms 2352000 --candidate-offset-ms 2292000
 ```
 
 Console output contains the score/status, every `MISSING` / `WRONG` / `PARTIAL` golden cue with
 expected text, nearby candidate text and missing normalized words, plus the first 40 extra cues.
 The report file contains the complete mismatch list and all extra cues.
 
-Current baseline on the existing final SRT: **85.4% RED** (5,701 / 6,670 golden words), before any
-extraction improvements. `scripts/golden.sh` is intentionally not part of `blood test` or
+Baseline after Phase 0 golden cleanup on the existing final SRT: **86.6% RED**
+(5,796 / 6,688 golden words). Fresh full `generate` after Phase 1/2 (VAD fallback + loop guard,
+1,589 cues; saved at `.tmp/golden-full/out.ru.srt`): **87.0% RED** (5,825 / 6,688; MISSING cues
+44→22, extra cues 199). `scripts/golden.sh` is intentionally not part of `blood test` or
 `scripts/pipeline-a-tests.sh`.

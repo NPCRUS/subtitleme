@@ -494,7 +494,7 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
     ensure_dir(work)?
     let hint: str = match cfg.from { .Some(x) => x.clone(), .None => "".clone() }
     let from_key: str = if hint.len() > 0 { hint.clone() } else { "auto".clone() }
-    let asr_key: str = hash_text("generate-asr-v2-dense-split|${cfg.input}|${info.duration_ms}|${audio_stream.index}|${audio_stream.codec}|$from_key|${cfg.whisper_model}|${cfg.vad_model}|${cfg.seg_model}|${cfg.emb_model}|${cfg.tag_model}|${cfg.tag_labels}|${cfg.llm_model}|${cfg.llm_temperature}")
+    let asr_key: str = hash_text("generate-asr-v3-vad-fallback030|${cfg.input}|${info.duration_ms}|${audio_stream.index}|${audio_stream.codec}|$from_key|${cfg.whisper_model}|${cfg.vad_model}|${cfg.seg_model}|${cfg.emb_model}|${cfg.tag_model}|${cfg.tag_labels}|${cfg.llm_model}|${cfg.llm_temperature}|${cfg.initial_prompt}")
     let key_path: str = join_path(work, "asr.key")
     if path_exists(key_path.clone()) {
         let old_key: str = std.text.trim(read_text_or(key_path.clone(), "")).clone()

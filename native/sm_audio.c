@@ -77,18 +77,44 @@ static void sb_fmt(Sb *b, const char *fmt, ...) {
     free(big);
 }
 
+static size_t utf8_seq_len(const unsigned char *p) {
+    unsigned char c = p[0];
+    if (c >= 0xC2 && c <= 0xDF) {
+        return (p[1] && (p[1] & 0xC0) == 0x80) ? 2 : 0;
+    }
+    if (c >= 0xE0 && c <= 0xEF) {
+        if (!p[1] || (p[1] & 0xC0) != 0x80 || !p[2] || (p[2] & 0xC0) != 0x80) return 0;
+        if (c == 0xE0 && p[1] < 0xA0) return 0;
+        if (c == 0xED && p[1] >= 0xA0) return 0;
+        return 3;
+    }
+    if (c >= 0xF0 && c <= 0xF4) {
+        if (!p[1] || (p[1] & 0xC0) != 0x80 || !p[2] || (p[2] & 0xC0) != 0x80 || !p[3] || (p[3] & 0xC0) != 0x80) return 0;
+        if (c == 0xF0 && p[1] < 0x90) return 0;
+        if (c == 0xF4 && p[1] >= 0x90) return 0;
+        return 4;
+    }
+    return 0;
+}
+
 static void sb_json_str(Sb *b, const char *s) {
     if (!s) s = "";
     sb_putn(b, "\"", 1);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
         unsigned char c = *p;
-        if (c == '"') sb_putn(b, "\\\"", 2);
-        else if (c == '\\') sb_putn(b, "\\\\", 2);
-        else if (c == '\n') sb_putn(b, "\\n", 2);
-        else if (c == '\r') sb_putn(b, "\\r", 2);
-        else if (c == '\t') sb_putn(b, "\\t", 2);
-        else if (c < 0x20) sb_fmt(b, "\\u%04x", (unsigned)c);
-        else sb_putn(b, (const char *)p, 1);
+        if (c == '"') { sb_putn(b, "\\\"", 2); p++; }
+        else if (c == '\\') { sb_putn(b, "\\\\", 2); p++; }
+        else if (c == '\n') { sb_putn(b, "\\n", 2); p++; }
+        else if (c == '\r') { sb_putn(b, "\\r", 2); p++; }
+        else if (c == '\t') { sb_putn(b, "\\t", 2); p++; }
+        else if (c < 0x20) { sb_fmt(b, "\\u%04x", (unsigned)c); p++; }
+        else if (c < 0x80) { sb_putn(b, (const char *)p, 1); p++; }
+        else {
+            size_t n = utf8_seq_len(p);
+            if (n > 0) { sb_putn(b, (const char *)p, n); p += n; }
+            else { sb_putn(b, "\xEF\xBF\xBD", 3); p++; }
+        }
     }
     sb_putn(b, "\"", 1);
 }
@@ -164,10 +190,31 @@ static void span_push(SpanVec *a, int32_t s, int32_t e) {
     a->len++;
 }
 
+/* ---------- env experiment/default knobs ---------- */
+
+static float env_float(const char *name, float fallback) {
+    const char *v = getenv(name);
+    if (!v || !*v) return fallback;
+    char *end = NULL;
+    double x = strtod(v, &end);
+    if (end == v) return fallback;
+    return (float)x;
+}
+
+static int env_int(const char *name, int fallback) {
+    const char *v = getenv(name);
+    if (!v || !*v) return fallback;
+    char *end = NULL;
+    long x = strtol(v, &end, 10);
+    if (end == v) return fallback;
+    return (int)x;
+}
+
 /* ---------- VAD ---------- */
 
-static int run_vad(const char *vad_model, const float *samples, int32_t n,
-                   SpanVec *out, Sb *warn) {
+static int run_vad_once(const char *vad_model, const float *samples, int32_t n,
+                        float threshold, float min_silence, float min_speech,
+                        SpanVec *out, Sb *warn) {
     if (!vad_model || !*vad_model) {
         sb_puts(warn, "VAD model not configured; using whole audio as speech");
         span_push(out, 0, (int32_t)((int64_t)n * 1000 / SM_SAMPLE_RATE));
@@ -176,9 +223,9 @@ static int run_vad(const char *vad_model, const float *samples, int32_t n,
     SherpaOnnxVadModelConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.silero_vad.model = vad_model;
-    cfg.silero_vad.threshold = 0.5f;
-    cfg.silero_vad.min_silence_duration = 0.35f;
-    cfg.silero_vad.min_speech_duration = 0.25f;
+    cfg.silero_vad.threshold = threshold;
+    cfg.silero_vad.min_silence_duration = min_silence;
+    cfg.silero_vad.min_speech_duration = min_speech;
     cfg.silero_vad.window_size = 512;
     cfg.silero_vad.max_speech_duration = 30.0f;
     cfg.sample_rate = SM_SAMPLE_RATE;
@@ -211,6 +258,36 @@ static int run_vad(const char *vad_model, const float *samples, int32_t n,
         SherpaOnnxVoiceActivityDetectorPop(vad);
     }
     SherpaOnnxDestroyVoiceActivityDetector(vad);
+    return 0;
+}
+
+static int run_vad(const char *vad_model, const float *samples, int32_t n,
+                   SpanVec *out, Sb *warn) {
+    float threshold = env_float("SUBTITLEME_VAD_THRESHOLD", 0.5f);
+    float min_silence = env_float("SUBTITLEME_VAD_MIN_SILENCE", 0.35f);
+    float min_speech = env_float("SUBTITLEME_VAD_MIN_SPEECH", 0.25f);
+    run_vad_once(vad_model, samples, n, threshold, min_silence, min_speech, out, warn);
+    /* Sensitivity fallback: recover speech that the primary VAD misses (crowd/shouted/overlapping
+       lines) without changing the primary windows that the dense-split pipeline relies on.
+       Only segments wholly outside primary speech are added. */
+    if (env_int("SUBTITLEME_VAD_FALLBACK", 1) != 0) {
+        float ft = env_float("SUBTITLEME_VAD_FALLBACK_THRESHOLD", 0.30f);
+        float fs = env_float("SUBTITLEME_VAD_FALLBACK_MIN_SILENCE", 0.20f);
+        float fp = env_float("SUBTITLEME_VAD_FALLBACK_MIN_SPEECH", 0.15f);
+        SpanVec sec = {0};
+        run_vad_once(vad_model, samples, n, ft, fs, fp, &sec, warn);
+        for (size_t i = 0; i < sec.len; i++) {
+            int overlaps = 0;
+            for (size_t j = 0; j < out->len; j++) {
+                if (sec.v[i].start_ms < out->v[j].end_ms && sec.v[i].end_ms > out->v[j].start_ms) {
+                    overlaps = 1;
+                    break;
+                }
+            }
+            if (!overlaps) span_push(out, sec.v[i].start_ms, sec.v[i].end_ms);
+        }
+        free(sec.v);
+    }
     return 0;
 }
 
@@ -483,8 +560,11 @@ int32_t sm_transcribe(const char *wav_path, const char *whisper_model,
         return rc;
     }
     struct whisper_context *ctx = g_whisper_ctx;
-    struct whisper_full_params wparams =
-        whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    int beam_size = env_int("SUBTITLEME_WHISPER_BEAM", 0);
+    int best_of = env_int("SUBTITLEME_WHISPER_BEST_OF", 5);
+    struct whisper_full_params wparams = beam_size > 0
+        ? whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH)
+        : whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     wparams.n_threads = n_threads > 0 ? n_threads : 8;
     wparams.translate = false;
     wparams.no_context = true;
@@ -501,7 +581,12 @@ int32_t sm_transcribe(const char *wav_path, const char *whisper_model,
     wparams.temperature_inc = 0.2f;
     wparams.max_len = 0;
     wparams.split_on_word = false;
-    wparams.greedy.best_of = 5;
+    if (beam_size > 0) {
+        wparams.beam_search.beam_size = beam_size;
+        wparams.beam_search.patience = 1.0f;
+    } else {
+        wparams.greedy.best_of = best_of > 0 ? best_of : 5;
+    }
     const char *lang = (language && *language) ? language : "auto";
     if (strcmp(lang, "auto") == 0) {
         wparams.language = "auto";

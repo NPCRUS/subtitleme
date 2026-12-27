@@ -74,6 +74,20 @@ test "repetition loop guard drops loops but keeps a few normal repeats" {
     assert out[5].keep
 }
 
+test "repetition loop guard keeps repeated short vocatives and chants" {
+    let cues: Vec<Cue> = Vec.new()
+    for i in 0..10u64 {
+        cues.push(new_cue(i + 1, i * 5000, i * 5000 + 1000, "Наташа!".clone()))
+    }
+    for i in 0..4u64 {
+        cues.push(new_cue(20 + i, 60000 + i * 1000, 61000 + i * 1000, "Горько!".clone()))
+    }
+    let out = drop_repetition_loops(cues)
+    let kept: u64 = 0
+    for c in out { if c.keep { kept += 1 } }
+    assert kept == 14
+}
+
 test "asr windows merge close speech, pad into gaps, and never overlap" {
     let speech: Vec<SpeechRegion> = Vec.new()
     speech.push(SpeechRegion { start_ms: 10_000, end_ms: 12_000 })

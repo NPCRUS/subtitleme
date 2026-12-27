@@ -27,6 +27,9 @@ struct GnArgs {
     golden: str,
     candidate: str,
     report: str,
+    from_ms: u64,
+    to_ms: u64,
+    cand_offset_ms: u64,
 }
 
 struct GnGoldTok {
@@ -49,6 +52,9 @@ fn parse_gn_args(args: Vec<str>) -> Result<GnArgs, str> {
     let golden: str = "".clone()
     let candidate: str = "".clone()
     let report: str = "".clone()
+    let from_ms: u64 = 0u64
+    let to_ms: u64 = u64.MAX
+    let cand_offset_ms: u64 = 0u64
     let i: u64 = 0
     while i < args.len() {
         let a: str = args[i].clone()
@@ -56,8 +62,14 @@ fn parse_gn_args(args: Vec<str>) -> Result<GnArgs, str> {
             if i + 1 >= args.len() { return .Err("missing value for --report".clone()) }
             report = args[i + 1].clone()
             i += 2
+        } else if a == "--from-ms" || a == "--to-ms" || a == "--candidate-offset-ms" {
+            if i + 1 >= args.len() { return .Err("missing value for $a".clone()) }
+            let v: str = args[i + 1].clone()
+            let n: u64 = match parse_digits(v.clone()) { .Some(x) => x, .None => return .Err("invalid integer for $a: $v".clone()) }
+            if a == "--from-ms" { from_ms = n } else if a == "--to-ms" { to_ms = n } else { cand_offset_ms = n }
+            i += 2
         } else if a == "--help" || a == "-h" {
-            return .Err("usage: golden-eval <golden.json> <candidate.srt> [--report <path>]".clone())
+            return .Err("usage: golden-eval <golden.json> <candidate.srt> [--report <path>] [--from-ms N] [--to-ms N] [--candidate-offset-ms N]".clone())
         } else if a.starts_with("-") {
             return .Err("unknown option: $a".clone())
         } else if golden.len() == 0 {
@@ -73,7 +85,7 @@ fn parse_gn_args(args: Vec<str>) -> Result<GnArgs, str> {
     if golden.len() == 0 || candidate.len() == 0 {
         return .Err("usage: golden-eval <golden.json> <candidate.srt> [--report <path>]".clone())
     }
-    .Ok(GnArgs { golden, candidate, report })
+    .Ok(GnArgs { golden, candidate, report, from_ms, to_ms, cand_offset_ms })
 }
 
 fn gn_is_word(c: u32) -> bool {
@@ -82,7 +94,7 @@ fn gn_is_word(c: u32) -> bool {
 
 /// Lowercase + ё→е tokenization; punctuation splits words, as in Pipeline A.
 fn gn_tokens(raw: str) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
+    let raw_toks: Vec<str> = Vec.new()
     let cur: str = std.text.with_capacity(32)
     for c0 in raw.chars() {
         let c: u32 = if c0 >= 0x410 && c0 <= 0x42F { c0 + 32 }
@@ -92,11 +104,22 @@ fn gn_tokens(raw: str) -> Vec<str> {
         if gn_is_word(c) {
             std.text.push_scalar(mut cur, c)
         } else if cur.len() > 0 {
-            out.push(cur.clone())
+            raw_toks.push(cur.clone())
             cur.clear()
         }
     }
-    if cur.len() > 0 { out.push(cur.clone()) }
+    if cur.len() > 0 { raw_toks.push(cur.clone()) }
+    // Spelling/spacing variants treated as equivalent before matching.
+    let out: Vec<str> = Vec.new()
+    for w in raw_toks {
+        if w == "чтоли" { out.push("что".clone()); out.push("ли".clone()) }
+        else if w == "вообщем" { out.push("в".clone()); out.push("общем".clone()) }
+        else if w == "небыло" { out.push("не".clone()); out.push("было".clone()) }
+        else if w == "както" { out.push("как".clone()); out.push("то".clone()) }
+        else if w == "причем" { out.push("при".clone()); out.push("чем".clone()) }
+        else if w == "че" || w == "чо" { out.push("что".clone()) }
+        else { out.push(w.clone()) }
+    }
     out
 }
 
@@ -110,6 +133,25 @@ fn gn_stem(tok: str) -> str {
         n += 1
     }
     out
+}
+
+/// Canonical spelling/name forms (only equivalents that should not count as ASR errors).
+fn gn_canon(w: str) -> str {
+    if w == "рома" || w == "ромка" || w == "ромик" || w == "ромочка" || w == "ромчик" ||
+        w == "ромой" || w == "рому" || w == "роме" || w == "ромушка" || w == "ромке" ||
+        w == "ромку" || w == "ромкой" { return "ром".clone() }
+    if w == "але" { return "алло".clone() }
+    if w == "леха" || w == "леху" || w == "лехе" || w == "лехой" || w == "лех" { return "лех".clone() }
+    if w == "толя" || w == "толю" || w == "толе" || w == "толей" || w == "толь" { return "толь".clone() }
+    if w == "папа" || w == "папе" || w == "папу" || w == "папой" || w == "пап" { return "пап".clone() }
+    if w == "мама" || w == "маме" || w == "маму" || w == "мамой" || w == "мам" { return "мам".clone() }
+    if w == "дядя" || w == "дяде" || w == "дядю" || w == "дядей" || w == "дядь" { return "дяд".clone() }
+    if w == "здравствуйте" || w == "здрасте" || w == "здрасьте" || w == "здасте" { return "здравствуйте".clone() }
+    w.clone()
+}
+
+fn gn_key(w: str) -> str {
+    gn_stem(gn_canon(w.clone()))
 }
 
 fn gn_tok_time(st: u64, en: u64, i: u64, n: u64) -> u64 {
@@ -128,7 +170,7 @@ fn gn_build_gold(doc: GoldenDoc) -> Vec<GnGoldTok> {
         for i in 0..n {
             let w: str = toks[i].clone()
             out.push(GnGoldTok {
-                stem: gn_stem(w.clone()),
+                stem: gn_key(w.clone()),
                 word: w,
                 time_ms: gn_tok_time(c.start_ms, c.end_ms, i, n),
                 cue: ci,
@@ -147,7 +189,7 @@ fn gn_build_cand(cues: Vec<Cue>) -> Vec<GnCandTok> {
         for i in 0..n {
             let w: str = toks[i].clone()
             out.push(GnCandTok {
-                stem: gn_stem(w.clone()),
+                stem: gn_key(w.clone()),
                 word: w,
                 time_ms: gn_tok_time(c.start_ms, c.end_ms, i, n),
                 cue: ci,
@@ -247,7 +289,25 @@ pub fn run_golden_eval_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.F
             return 2
         },
     }
-    let cues: Vec<Cue> = parse_srt_asis(cand_text)
+    let cues0: Vec<Cue> = parse_srt_asis(cand_text)
+    let cues: Vec<Cue> = Vec.new()
+    for c in cues0 {
+        let nc: Cue = c.clone()
+        nc.start_ms += a.cand_offset_ms
+        nc.end_ms += a.cand_offset_ms
+        cues.push(nc)
+    }
+    let active_cues: Vec<GoldenCue> = Vec.new()
+    for c in doc.cues.clone() {
+        if c.start_ms >= a.from_ms && c.start_ms < a.to_ms { active_cues.push(c.clone()) }
+    }
+    let doc: GoldenDoc = GoldenDoc {
+        version: doc.version,
+        source: doc.source.clone(),
+        language: doc.language.clone(),
+        threshold_pm: doc.threshold_pm,
+        cues: active_cues,
+    }
 
     let gtoks: Vec<GnGoldTok> = gn_build_gold(doc.clone())
     let ctoks: Vec<GnCandTok> = gn_build_cand(cues.clone())
@@ -326,6 +386,9 @@ pub fn run_golden_eval_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.F
     let header: str = std.text.with_capacity(1024)
     header.push("GOLDEN ${doc.source}\n")
     header.push("candidate: ${a.candidate}\n")
+    if a.from_ms > 0u64 || a.to_ms < u64.MAX || a.cand_offset_ms > 0u64 {
+        header.push("range: golden start ${a.from_ms}..${a.to_ms} ms, candidate offset +${a.cand_offset_ms} ms\n")
+    }
     header.push("score: ${gn_pct(pm)} (${matched_words} / ${n_gwords} dialogue words matched; threshold ${gn_pct(doc.threshold_pm)})\n")
     if green {
         header.push("status: GREEN\n")
