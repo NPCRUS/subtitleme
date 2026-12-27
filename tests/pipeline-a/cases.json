@@ -1,19 +1,20 @@
 {
-  "version": 1,
+  "version": 2,
   "media_env": "SUBTITLEME_TEST_MEDIA",
   "default_media": "Gor`ko_2013_BDRip_by_Dalemake.mkv",
+  "wav_dir": "tests/pipeline-a/wav",
   "cases": [
     {
       "id": "missing-dialogue-0350",
-      "description": "Dialogue at 3:50-4:20 that whole-film Whisper lost to a repetition loop; also guards chunk-edge truncation (Таня -> аня).",
+      "description": "Dialogue at 3:50-4:20 that whole-film Whisper lost to a repetition loop; also guards chunk-edge truncation (Таня -> аня). Audio-core test on a pre-extracted WAV.",
+      "wav": "missing-dialogue-0350.wav",
       "start_ms": 220000,
       "end_ms": 265000,
-      "modes": [
-        "mock",
-        "live"
-      ],
       "max_wall_s": 90,
       "max_cue_ms": 15000,
+      "max_cue_chars": 0,
+      "min_cues": 0,
+      "known_issue": "",
       "required": [
         {
           "text": "Ну-ка, сфоткай меня на фоне",
@@ -46,66 +47,33 @@
       ],
       "forbidden": [
         {
-          "regex": "(?:^|[^\\w])аня(?:\\b|[^\\w])",
+          "text": "",
+          "word": "аня",
+          "any": [],
           "reason": "chunk-edge truncation of Таня"
         },
         {
-          "regex": "(?:а,?\\s*да\\.?\\s+){2,}чуть-чуть",
+          "text": "",
+          "word": "",
+          "any": [
+            "а да а да чуть чуть"
+          ],
           "reason": "whole-film Whisper repetition loop"
         }
-      ]
-    },
-    {
-      "id": "zhgi-low-confidence",
-      "description": "Raw ASR mishears жги as беги/скинь (low token confidence); normal refinement alone rationalizes the word, so the focused low-confidence colloquial-slot review must recover жги while keeping the surrounding ring dialogue.",
-      "start_ms": 3535000,
-      "end_ms": 3565000,
-      "modes": [
-        "mock",
-        "live"
       ],
-      "max_wall_s": 90,
-      "max_cue_ms": 15000,
-      "required": [
-        {
-          "text": "Парашют специального назначения",
-          "at_ms": 3538600
-        },
-        {
-          "text": "Сергей, это святое кольцо",
-          "at_ms": 3541000
-        },
-        {
-          "text": "счастье",
-          "at_ms": 3546000
-        }
-      ],
-      "live_only_required": [
-        {
-          "text": "Ну, ребята, давай, жги",
-          "at_ms": 3549500
-        }
-      ],
-      "live_only_forbidden": [
-        {
-          "regex": "\\b(?:беги|скинь)\\b",
-          "reason": "misheard/guessed wrong continuation of 'давай, ...' instead of жги"
-        }
-      ]
+      "separate": []
     },
     {
       "id": "chaotic-overlap-0130",
-      "description": "Chaotic rapid multi-speaker exchange at 1:30-2:30: the long dense VAD window must be split into shorter overlapping ASR windows so turns become separate cues and words are preserved; also exercises clip audio extraction.",
+      "description": "Chaotic rapid multi-speaker exchange at 1:30-2:30: dense-window split must produce separate cues and preserve words. Audio-core test on a pre-extracted WAV.",
+      "wav": "chaotic-overlap-0130.wav",
       "start_ms": 90000,
       "end_ms": 150000,
-      "modes": [
-        "mock",
-        "live"
-      ],
       "max_wall_s": 120,
       "max_cue_ms": 6500,
       "max_cue_chars": 140,
       "min_cues": 20,
+      "known_issue": "",
       "required": [
         {
           "text": "Я русалка",
@@ -156,6 +124,26 @@
           "at_ms": 138500
         }
       ],
+      "forbidden": [
+        {
+          "text": "",
+          "word": "",
+          "any": [
+            "соленей",
+            "чаром",
+            "убьешь зону",
+            "не чесно",
+            "крутото"
+          ],
+          "reason": "old long-window garbled ASR"
+        },
+        {
+          "text": "мы чувствуем танцевали",
+          "word": "",
+          "any": [],
+          "reason": "stitching fragment lost at overlap"
+        }
+      ],
       "separate": [
         [
           "Рома, ты же не гей",
@@ -173,79 +161,6 @@
           "Привет, меня зовут Рома",
           "Это Наташа"
         ]
-      ],
-      "forbidden": [
-        {
-          "regex": "соленей|чаром|убьешь зону|не чесно|крутото",
-          "reason": "old long-window garbled ASR"
-        },
-        {
-          "regex": "мы\\s+чувствуем\\s+танцевали",
-          "reason": "stitching fragment lost at overlap"
-        }
-      ]
-    },
-    {
-      "id": "credits-song-end",
-      "description": "End credits / closing song: voice-only filtering must drop credit text and sung lyrics, and no repetition loops may reappear.",
-      "start_ms": 5995000,
-      "end_ms": 6035000,
-      "modes": [
-        "live"
-      ],
-      "max_wall_s": 90,
-      "max_cue_ms": 15000,
-      "required": [],
-      "forbidden": [
-        {
-          "text": "Субтитры",
-          "reason": "subtitle credit sign"
-        },
-        {
-          "text": "DimaTorzok",
-          "reason": "subtitle credit name"
-        },
-        {
-          "text": "аисты",
-          "reason": "sung closing lyric"
-        },
-        {
-          "regex": "чуть-чуть[\\s\\W]*(?:чуть-чуть|а,?\\s*да)",
-          "reason": "old repetition loop"
-        }
-      ],
-      "allow_no_dialogue": true
-    },
-    {
-      "id": "opening-credits",
-      "description": "Opening subtitle credit sign must be filtered while the opening spoken lines are kept.",
-      "start_ms": 25000,
-      "end_ms": 45000,
-      "modes": [
-        "mock",
-        "live"
-      ],
-      "max_wall_s": 90,
-      "max_cue_ms": 15000,
-      "required": [
-        {
-          "text": "Привет, Наташа и Рома",
-          "at_ms": 36800
-        },
-        {
-          "text": "Вот, это ваше свадебное видео",
-          "at_ms": 38900
-        }
-      ],
-      "live_only_forbidden": [
-        {
-          "text": "Субтитры",
-          "reason": "opening subtitle credit sign"
-        },
-        {
-          "text": "Симон",
-          "reason": "opening subtitle credit name"
-        }
       ]
     }
   ]

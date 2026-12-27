@@ -1,0 +1,89 @@
+namespace subtitleme
+
+// Test-only audio-core program logic: WAV -> analysis -> chunked ASR -> cues -> raw SRT.
+// No LLM, no video container, no mock server.
+
+struct AudioEvalArgs {
+    wav: str,
+    out_srt: str,
+    work_dir: str,
+    from: str,
+}
+
+fn parse_audio_eval_args(args: Vec<str>) -> Result<AudioEvalArgs, str> {
+    let wav: str = "".clone()
+    let out_srt: str = "".clone()
+    let work_dir: str = "".clone()
+    let from: str = "ru".clone()
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--out" || a == "-o" || a == "--work-dir" || a == "--from" {
+            if i + 1 >= args.len() { return .Err("missing value for $a".clone()) }
+            let v: str = args[i + 1].clone()
+            if a == "--out" || a == "-o" { out_srt = v } else if a == "--work-dir" { work_dir = v } else { from = v }
+            i += 2
+        } else if a.starts_with("-") {
+            return .Err("unknown option: $a".clone())
+        } else if wav.len() == 0 {
+            wav = a
+            i += 1
+        } else {
+            return .Err("unexpected argument: $a".clone())
+        }
+    }
+    if wav.len() == 0 { return .Err("usage: audio-eval <input.wav> --from <lang> --out <out.srt> --work-dir <dir>".clone()) }
+    if out_srt.len() == 0 { return .Err("missing --out <out.srt>".clone()) }
+    if work_dir.len() == 0 { return .Err("missing --work-dir <dir>".clone()) }
+    .Ok(AudioEvalArgs { wav, out_srt, work_dir, from })
+}
+
+priv fn run_audio_eval(a: AudioEvalArgs) -> () needs { AudioIntel, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    if !path_exists(a.wav.clone()) { fail AppError { message: "audio-eval: input WAV not found: ${a.wav}" } }
+    ensure_dir(a.work_dir.clone())?
+    let out_parent: str = parent_dir(a.out_srt.clone())
+    ensure_dir(out_parent)?
+
+    let cfg: Config = default_config()
+    cfg.from = .Some(parse_iso_lang(a.from.clone()))
+
+    let analysis_path: str = join_path(a.work_dir.clone(), "analysis.json")
+    std.sys.Stdio.eprintln("audio-eval: analyzing ${file_name(a.wav.clone())}...")
+    let analysis: AudioAnalysis = analyze_audio(a.wav.clone(), cfg.clone(), true, analysis_path.clone())?
+    save_analysis_cache(analysis_path, analysis.clone())?
+
+    let transcript_path: str = join_path(a.work_dir.clone(), "transcript.json")
+    let asr_dir: str = join_path(a.work_dir.clone(), "asr")
+    std.sys.Stdio.eprintln("audio-eval: transcribing...")
+    let tr: Transcript = transcribe_chunked(a.wav.clone(), analysis.clone(), cfg.clone(), a.from.clone(), asr_dir)?
+    save_transcript_cache(transcript_path, tr.clone())?
+
+    let cue_analysis: AudioAnalysis = analysis.clone()
+    cue_analysis.speech = Vec.new()
+    let raw: Vec<Cue> = build_cues_from_transcript(tr.clone(), cue_analysis)
+    let pre: Vec<Cue> = prefilter_transcript_cues(raw, analysis.clone())
+    let cues: Vec<Cue> = drop_repetition_loops(pre)
+    save_cues(join_path(a.work_dir.clone(), "cues.json"), cues.clone())?
+
+    let kept: u64 = count_kept(cues.clone())
+    let srt: str = render_srt(cues, a.from.clone(), 0u64)
+    write_text_atomic(a.out_srt.clone(), srt)?
+    std.sys.Stdio.eprintln("audio-eval: wrote ${a.out_srt} ($kept cues)")
+}
+
+pub fn run_audio_eval_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.FsSys, NativeAudio } {
+    let parsed: Result<AudioEvalArgs, str> = parse_audio_eval_args(args)
+    let result: Result<(), AppError> = match parsed {
+        .Ok(a) => provide { std.mem.Arena, AudioIntel.Native } {
+            try { run_audio_eval(a)?; .Ok(()) } catch { e => .Err(e) }
+        },
+        .Err(msg) => .Err(error(msg)),
+    }
+    match result {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("audio-eval: ${e.message}")
+            1
+        },
+    }
+}

@@ -1,48 +1,58 @@
-# Pipeline A regression tests (audio → source subtitles)
+# Pipeline A audio-core regression tests (WAV → VAD/ASR → cues)
 
-These are **Pipeline A** tests, not full-chain E2E: real audio clips are extracted from the toy film and pushed through the actual local audio pipeline (`ffmpeg` → VAD → chunked Whisper → cue building → dialogue filtering → glossary → source proofreading → SRT), then checked for required/forbidden subtitle content and structural QA.
+These tests focus only on the **audio extraction/ASR/cue-building core**: a pre-extracted 16 kHz mono WAV goes through the real local audio stack (`analyze_audio`: VAD/diarization/tags → `transcribe_chunked` with dense-window second pass → cue builder + deterministic prefilter + repetition-loop guard), then the raw cues are checked against audio-only assertions.
 
-The full chain `generate → translate → mux` is covered separately by `scripts/smoke.sh` with a synthetic MKV and mock LLM.
+**Skipped by design:** movie/MKV cutting on every run, LLM dialogue classifier, glossary/context, proofreading/focused repair, translation, mux/burn, DeepSeek/`.env`, mock HTTP server, Python. The runner and assertions are Blood.
 
 ## Layout
 
-- `cases.json` — clips (film-absolute `start_ms`/`end_ms`), required phrases with times, forbidden patterns, live-only assertions, known issues, wall budgets.
-- `baseline.json` — recorded per-case metrics (`required_found`, `forbidden_hits`, `cues`, `wall_s`) for mock and live modes. Regressions fail; improvements are allowed. Only update with `--update-baseline` after inspecting diffs.
-- Audio clips are **not committed**: the runner extracts audio-only 16 kHz PCM16 MKVs into `.tmp/pipeline-a/<mode>/<case>/` on demand from `SUBTITLEME_TEST_MEDIA` or `Gor`ko_2013_BDRip_by_Dalemake.mkv`. If the media file is absent the suite reports `SKIP` (exit 0) unless `--require-media` is passed.
+- `cases.json` — case declarations: `id`, `wav` filename, clip `start_ms`/`end_ms` (for initial WAV extraction + timing mapping), required phrases with film-absolute `at_ms`, forbidden rules (`text`/`word`/`any` normalized patterns), optional `max_cue_ms`/`max_cue_chars`/`min_cues`/`separate` pairs, wall budget, `known_issue`.
+- `baseline.json` — recorded per-case metrics (`required_found`, `required_total`, `forbidden_hits`, `cues`, `wall_ms`) compared on every run; update only with `--update-baseline` after inspecting results.
+- `wav/` — local ignored WAV fixtures (16 kHz mono PCM16), e.g. `missing-dialogue-0350.wav`, `chaotic-overlap-0130.wav`. Extracted once from `SUBTITLEME_TEST_MEDIA` or the default toy MKV via `ffmpeg`; reused across runs. Can be placed manually / set `PIPELINE_A_WAV_DIR`. If a WAV and the source media are both missing, the case is skipped unless `--require-media`.
+
+## Implementation
+
+- `src/audio_eval_core.blood` + `src/audio_eval.blood` — Blood dev program `bin/audio-eval <wav> --from ru --out <srt> --work-dir <dir>` (built by `scripts/bootstrap.sh` or the wrapper). Runs analysis → transcript → cues → raw SRT/diagnostics; no LLM/network/video.
+- `src/pipeline_a_tests.blood` — Blood test-suite runner/integration (`blood test -k "pipeline-a"`), also runs in default `blood test` when inputs are present. Loads cases/baseline, extracts missing WAVs in parallel, runs `bin/audio-eval` for all selected cases **in parallel by default** via `std.sys.run_batch` (`PIPELINE_A_JOBS`, default `min(4, cases)`), evaluates assertions/baseline, writes artifacts/logs under `.tmp/pipeline-a/<case>/`.
+- `scripts/pipeline-a-tests.sh` — thin wrapper mapping flags to env vars and invoking `blood test -k "pipeline-a" --show-output`.
 
 ## Run
 
 ```sh
-# full quality check with real DeepSeek (needs .env or DEEPSEEK_API_KEY; a few cents per run)
-scripts/pipeline-a-tests.sh --mode live
+# all audio-core cases (parallel; WAV fixtures prepared if needed)
+scripts/pipeline-a-tests.sh
 
-# free deterministic audio/cue checks with the mock LLM
-scripts/pipeline-a-tests.sh --mode mock
+# one case / choose parallelism
+scripts/pipeline-a-tests.sh --case chaotic-overlap-0130 --jobs 1
 
-# one case, inspect artifacts
-scripts/pipeline-a-tests.sh --mode live --case zhgi-low-confidence
+# force re-extracting WAV fixtures from movie audio
+scripts/pipeline-a-tests.sh --refresh-wavs
 
-# record new baseline after reviewing results
-scripts/pipeline-a-tests.sh --mode live --update-baseline
+# record baseline after inspecting results
+scripts/pipeline-a-tests.sh --update-baseline
+
+# enforce media presence instead of skip
+scripts/pipeline-a-tests.sh --require-media
+
+# or through the Blood test suite directly (mock/offline; no key needed)
+blood test -k "pipeline-a" --show-output
 ```
 
-Artifacts (clip MKV, generated SRT, generate work dir, logs) are kept under `.tmp/pipeline-a/<mode>/<case>/`.
+Useful env vars: `PIPELINE_A_WAV_DIR`, `PIPELINE_A_JOBS`, `PIPELINE_A_CASES`, `PIPELINE_A_UPDATE_BASELINE=1`, `PIPELINE_A_REFRESH_WAVS=1`, `PIPELINE_A_REQUIRE_MEDIA=1`, `PIPELINE_A_STRICT_KNOWN=1`, `SUBTITLEME_TEST_MEDIA`, `SUBTITLEME_ROOT`.
 
 ## Assertions
 
-- **Required phrases**: normalized (case/punctuation-insensitive, ё→е) substring match in a kept cue overlapping the expected time (±2500 ms, film-absolute converted to clip-relative).
-- **Forbidden patterns/text**: regex or normalized text must not appear in any kept cue.
-- `live_only_*` assertions are skipped in mock mode because classifier/proofreading behavior is replaced by the mock LLM.
-- **Structure**: valid cues, non-overlapping monotonic timings, no empty cues, cue duration ≤ `max_cue_ms`, optional `max_cue_chars`/`min_cues`, no normalized cue text repeated ≥4 times.
-- **Separate turns** (`separate`): listed phrase pairs must not appear together in one cue; guards per-turn splitting in chaotic dialogue.
-- **Known issues**: a case with `known_issue` reports `KNOWN` (not a failure) while unmet; its metrics are still baseline-checked so it cannot silently get worse. Remove `known_issue` once fixed.
+- **Required phrases:** normalized (case/punctuation-insensitive, `ё→е`) substring in a cue overlapping the expected time (±2500 ms, clip-relative conversion from film-absolute `at_ms`).
+- **Forbidden:** normalized substring `text`, standalone `word` token, or `any` list.
+- **Structure:** valid cues, non-overlapping monotonic timings, no empty cues, duration ≤ `max_cue_ms`, optional `max_cue_chars`/`min_cues`, no normalized cue text repeated ≥4 times.
+- **Separate turns:** `separate` phrase pairs must not appear together in one cue.
+- **Performance / baseline:** `max_wall_s` budget enforced; baseline `required_found` must not drop and `forbidden_hits` must not rise. `--update-baseline` is explicit and refuses to write if any case fails.
 
 ## Cases
 
-| id | clip | purpose |
+| id | WAV | guards |
 |---|---|---|
-| `missing-dialogue-0350` | 03:40–04:25 | 3:50–4:20 loop-loss regression; chunk-edge `Таня` truncation |
-| `zhgi-low-confidence` | 58:55–59:25 | low-confidence `беги`/`скинь` → `жги`; focused colloquial-slot review after `давай` |
-| `chaotic-overlap-0130` | 1:30–2:30 | long dense window split into shorter overlapping ASR passes; rapid turns stay separate cues; no lost/garbled words |
-| `credits-song-end` | 1:39:55–1:40:35 | credits/sung-lyric filtering and no repetition loop |
-| `opening-credits` | 00:00:25–00:00:45 | opening credit sign dropped, spoken lines retained |
+| `missing-dialogue-0350` | 3:40–4:25 | whole-film Whisper loop-loss regression at 3:50–4:20; chunk-edge `Таня` → `аня` truncation |
+| `chaotic-overlap-0130` | 1:30–2:30 | dense-window second pass, per-turn cue separation, recovered phrases, forbidden old garbled ASR, cue length/count limits |
+
+LLM-dependent cases (`zhgi-low-confidence`, `credits-song-end`, `opening-credits`) are not part of this audio-core suite; they exercised classifier/proofreading behavior outside this scope.

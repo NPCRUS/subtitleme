@@ -2,7 +2,7 @@ namespace subtitleme
 
 /// Raw C shim calls (native/sm_audio.c). Arguments are NUL-terminated C strings; each call
 /// writes JSON to out_path and returns 0 on success.
-priv extern service NativeAudio {
+pub extern service NativeAudio {
     fn sm_abi_version() -> i32 = "sm_abi_version"
     fn sm_transcribe(wav: std.ffi.CStr, whisper_model: std.ffi.CStr, language: std.ffi.CStr,
                      n_threads: i32, use_gpu: i32, initial_prompt: std.ffi.CStr,

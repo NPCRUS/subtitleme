@@ -1,0 +1,7 @@
+namespace subtitleme.audio_eval
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.FsSys } {
+    provide { subtitleme.NativeAudio } {
+        subtitleme.run_audio_eval_cli(std.os.args())
+    }
+}

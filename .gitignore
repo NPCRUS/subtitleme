@@ -20,3 +20,4 @@ __pycache__/
 
 # local secrets (never commit)
 .env
+tests/pipeline-a/wav/

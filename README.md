@@ -160,6 +160,7 @@ src/
   dialogue.blood                 ASR cue building + dialogue-only filtering (generate only)
   media.blood  mux.blood  burn.blood  probe/extract + mux/verify + burn-in
   audio*.blood  llm*.blood       AudioIntel / LlmBackend services + providers
+  audio_eval*.blood  pipeline_a_tests.blood  test-only WAV audio-core helper + Pipeline A Blood suite
   srt.blood  util.blood  *_tests.blood
 native/sm_audio.{h,c}            C shim for whisper.cpp + sherpa-onnx
 scripts/bootstrap.sh  scripts/smoke.sh  scripts/blood-cc.sh  scripts/burn-calibration.sh
@@ -176,15 +177,14 @@ export BLOOD_PKG_CACHE=/tmp/opencode/subtitleme-pkg-cache
 export BLOOD_CC="$PWD/scripts/blood-cc.sh"      # adds local rpath on link steps
 unset LD_LIBRARY_PATH
 blood check
-BLOOD_NO_VERDICT_CACHE=1 blood test             # 47 tests, all native
+BLOOD_NO_VERDICT_CACHE=1 blood test             # all native tests incl. pipeline-a audio suite
 blood lint                                      # 0 findings
 blood build subtitleme.main -o ./bin/subtitleme
 scripts/smoke.sh                                # synthetic chain: generate -> translate -> mux -> burn + embedded + preview + cache
-scripts/pipeline-a-tests.sh --mode mock         # real toy-film audio clips -> actual generate (mock LLM, free)
-scripts/pipeline-a-tests.sh --mode live         # same with real DeepSeek; checks source-subtitle quality vs baseline
+scripts/pipeline-a-tests.sh                    # audio-core WAV -> VAD/ASR/cues regression, parallel, no LLM/Python runner
 ```
 
-**Pipeline A regression tests** (`tests/pipeline-a/`, `scripts/pipeline-a-tests.sh`): clips are extracted on demand from the toy MKV (not committed) and run through the real audio pipeline; `cases.json` defines required/forbidden phrases, timing windows, structural QA and wall budgets, and `baseline.json` records metrics so accuracy regressions fail. `missing-dialogue-0350` guards the 3:50–4:20 loss and `Таня` truncation; `zhgi-low-confidence` tracks `беги/жги`; `credits-song-end` and `opening-credits` guard dialogue-only filtering. See `tests/pipeline-a/README.md`.
+**Pipeline A audio-core regression tests** (`tests/pipeline-a/`, `scripts/pipeline-a-tests.sh`, `src/pipeline_a_tests.blood`): pre-extracted 16 kHz WAV fixtures (cached in gitignored `tests/pipeline-a/wav/`, generated once from the toy MKV on demand) go through the real Blood audio core via `bin/audio-eval` (VAD/diarization/tags → chunked Whisper + dense split → cue builder/deterministic prefilter) with **no LLM/classifier/glossary/proofreading/translation**. Runs **in parallel by default** (`PIPELINE_A_JOBS`, default min(4, cases)) through `std.sys.run_batch` as part of `blood test` (`-k "pipeline-a"`). `cases.json` defines required/forbidden phrases, timing windows, structural QA and wall budgets; `baseline.json` records metrics so regressions fail. `missing-dialogue-0350` guards 3:50–4:20 and `Таня` truncation; `chaotic-overlap-0130` guards 1:30–2:30 dense splitting/turns. See `tests/pipeline-a/README.md`.
 
 `BLOOD_CC=scripts/blood-cc.sh` wraps `clang` and appends `-Wl,-rpath,$ROOT/vendor/audio/shared/lib` on link steps so Blood's test binaries (spawned from `/tmp` without `LD_LIBRARY_PATH`) can load the local shared sherpa/ONNX Runtime libs. The `./subtitleme` launcher sets `LD_LIBRARY_PATH` for normal runs.
 

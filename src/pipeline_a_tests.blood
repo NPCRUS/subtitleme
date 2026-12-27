@@ -1,0 +1,644 @@
+namespace subtitleme
+
+// ============================================================================
+// Pipeline A audio-extraction regression suite (WAV -> analysis -> ASR -> cues)
+// No LLM, no video container, no Python.
+// ============================================================================
+
+@derive(std.Json)
+struct PARequired {
+    text: str,
+    at_ms: u64,
+}
+
+@derive(std.Json)
+struct PAForbidden {
+    text: str,
+    word: str,
+    any: Vec<str>,
+    reason: str,
+}
+
+@derive(std.Json)
+struct PACase {
+    id: str,
+    description: str,
+    wav: str,
+    start_ms: u64,
+    end_ms: u64,
+    max_wall_s: u64,
+    max_cue_ms: u64,
+    max_cue_chars: u64,
+    min_cues: u64,
+    known_issue: str,
+    required: Vec<PARequired>,
+    forbidden: Vec<PAForbidden>,
+    separate: Vec<Vec<str>>,
+}
+
+@derive(std.Json)
+struct PACasesDoc {
+    version: u64,
+    media_env: str,
+    default_media: str,
+    wav_dir: str,
+    cases: Vec<PACase>,
+}
+
+@derive(std.Json)
+struct PABaselineEntry {
+    id: str,
+    required_found: u64,
+    required_total: u64,
+    forbidden_hits: u64,
+    cues: u64,
+    wall_ms: u64,
+}
+
+@derive(std.Json)
+struct PABaselineDoc {
+    version: u64,
+    cases: Vec<PABaselineEntry>,
+}
+
+const PA_TIME_TOL_MS: i64 = 2500
+const PA_MAX_DUP: u64 = 3
+
+// ---------- pure helpers (unit-tested below) ----------
+
+pub fn pa_norm(raw: str) -> str {
+    let out: str = std.text.with_capacity(raw.len() + 8)
+    let pending: bool = false
+    for c0 in raw.chars() {
+        let c: u32 = if c0 >= 0x410 && c0 <= 0x42F { c0 + 32 }
+            else if c0 == 0x401 { 0x435 }
+            else if c0 == 0x451 { 0x435 }
+            else if c0 >= 65 && c0 <= 90 { c0 + 32 }
+            else { c0 }
+        let keep: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) ||
+            (c >= 0x430 && c <= 0x44F) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3040 && c <= 0x30FF) ||
+            (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x80 && c != 0xAB && c != 0xBB && c != 0x2014 && c != 0x2013 && c != 0x2026)
+        if keep {
+            if pending && out.len() > 0 { std.text.push_scalar(mut out, 32) }
+            pending = false
+            std.text.push_scalar(mut out, c)
+        } else if out.len() > 0 {
+            pending = true
+        }
+    }
+    out
+}
+
+pub fn pa_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: str = pa_norm(raw)
+    if n.len() == 0 { return out }
+    for w in n.split(" ") {
+        if w.len() > 0 { out.push(w.clone()) }
+    }
+    out
+}
+
+fn pa_is_subseq(needle: str, hay: str) -> bool {
+    if needle.len() == 0 { return false }
+    hay.contains(needle.clone())
+}
+
+/// Returns a list of assertion errors for one case.
+pub fn pa_assert_case(c: PACase, cues: Vec<Cue>) -> Vec<str> {
+    let errors: Vec<str> = Vec.new()
+
+    // Required phrases + timing windows.
+    for req in c.required {
+        let needle: str = pa_norm(req.text.clone())
+        let at_rel: i64 = req.at_ms.to_i64() - c.start_ms.to_i64()
+        let ok: bool = false
+        for cue in cues.clone() {
+            let cs: i64 = cue.start_ms.to_i64()
+            let ce: i64 = cue.end_ms.to_i64()
+            if needle.len() > 0 && pa_norm(cue.source.clone()).contains(needle.clone()) &&
+                cs <= at_rel + PA_TIME_TOL_MS && ce >= at_rel - PA_TIME_TOL_MS {
+                ok = true
+                break
+            }
+        }
+        if !ok { errors.push("missing required: ${req.text}".clone()) }
+    }
+
+    // Forbidden text / standalone word / any-of list.
+    for f in c.forbidden {
+        let ftext: str = pa_norm(f.text.clone())
+        let fword: str = if f.word.len() > 0 { pa_norm(f.word.clone()) } else { "".clone() }
+        let mut_any: Vec<str> = Vec.new()
+        for a in f.any.clone() {
+            let na: str = pa_norm(a.clone())
+            if na.len() > 0 { mut_any.push(na) }
+        }
+        for cue in cues.clone() {
+            let nc: str = pa_norm(cue.source.clone())
+            let mut_hit: bool = false
+            let mut_pat: str = "".clone()
+            if ftext.len() > 0 && pa_is_subseq(ftext.clone(), nc.clone()) {
+                mut_hit = true
+                mut_pat = f.text.clone()
+            }
+            if !mut_hit && fword.len() > 0 {
+                for tok in pa_tokens(cue.source.clone()) {
+                    if tok == fword { mut_hit = true; mut_pat = f.word.clone(); break }
+                }
+            }
+            if !mut_hit {
+                for a in mut_any.clone() {
+                    if pa_is_subseq(a.clone(), nc.clone()) { mut_hit = true; mut_pat = a.clone(); break }
+                }
+            }
+            if mut_hit {
+                errors.push("forbidden hit: $mut_pat in '${pa_short(cue.source.clone(), 90)}'".clone())
+            }
+        }
+    }
+
+    // Structure QA.
+    if c.min_cues > 0 && cues.len() < c.min_cues {
+        errors.push("too few cues: ${cues.len()} < ${c.min_cues}".clone())
+    }
+    let prev_end: u64 = 0
+    let has_prev: bool = false
+    let mut_counts: Vec<str> = Vec.new()
+    let mut_count_n: Vec<u64> = Vec.new()
+    for i in 0..cues.len() {
+        let cue: Cue = cues[i].clone()
+        if std.text.trim(cue.source.clone()).len() == 0 { errors.push("cue ${i + 1}: empty text".clone()) }
+        if cue.end_ms <= cue.start_ms { errors.push("cue ${i + 1}: non-positive duration".clone()) }
+        if cue.end_ms - cue.start_ms > c.max_cue_ms {
+            errors.push("cue ${i + 1}: duration ${cue.end_ms - cue.start_ms} ms > ${c.max_cue_ms} ms".clone())
+        }
+        if c.max_cue_chars > 0 && pa_char_count(cue.source.clone()) > c.max_cue_chars {
+            errors.push("cue ${i + 1}: ${pa_char_count(cue.source.clone())} chars > ${c.max_cue_chars}".clone())
+        }
+        if has_prev && cue.start_ms < prev_end { errors.push("cue ${i + 1}: overlaps previous cue".clone()) }
+        if cue.end_ms > prev_end { prev_end = cue.end_ms }
+        has_prev = true
+        let key: str = pa_norm(cue.source.clone())
+        let found: bool = false
+        for j in 0..mut_counts.len() {
+            if mut_counts[j] == key {
+                mut_count_n[j] += 1
+                found = true
+                if mut_count_n[j] == PA_MAX_DUP + 1u64 {
+                    errors.push("repeated cue text x${mut_count_n[j]}: ${pa_short(key.clone(), 60)}".clone())
+                }
+                break
+            }
+        }
+        if !found { mut_counts.push(key); mut_count_n.push(1u64) }
+    }
+
+    // Separate turn pairs must not share one cue.
+    for pair in c.separate {
+        if pair.len() < 2 { continue }
+        let a: str = pa_norm(pair[0].clone())
+        let b: str = pa_norm(pair[1].clone())
+        if a.len() == 0 || b.len() == 0 { continue }
+        for cue in cues.clone() {
+            let nc: str = pa_norm(cue.source.clone())
+            if nc.contains(a.clone()) && nc.contains(b.clone()) {
+                errors.push("phrases expected in separate cues appear together: ${pair[0]} + ${pair[1]}".clone())
+            }
+        }
+    }
+    errors
+}
+
+fn pa_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+fn pa_short(s: str, max_len: u64) -> str {
+    let one: str = collapse_spaces(s)
+    if one.len() <= max_len { return one }
+    one[..max_len].clone()
+}
+
+// ---------- environment / IO helpers ----------
+
+fn pa_env(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn pa_env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let raw: str = std.text.trim(pa_env(name.clone())).clone()
+    if raw.len() == 0 { return fallback }
+    try { std.num.parse_u64(raw)? } catch { _ => fallback }
+}
+
+fn pa_root() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let env_root: str = pa_env("SUBTITLEME_ROOT".clone())
+    if env_root.len() > 0 && path_exists(join_path(env_root.clone(), "tests/pipeline-a/cases.json")) {
+        return .Some(env_root)
+    }
+    let pwd: str = pa_env("PWD".clone())
+    if pwd.len() > 0 && path_exists(join_path(pwd.clone(), "tests/pipeline-a/cases.json")) {
+        return .Some(pwd)
+    }
+    if path_exists("tests/pipeline-a/cases.json".clone()) { return .Some(".".clone()) }
+    .None
+}
+
+fn pa_path(root: str, p: str) -> str {
+    if p.starts_with("/") { return p.clone() }
+    join_path(root.clone(), p.clone())
+}
+
+fn pa_load_cases(path: str) -> PACasesDoc needs { std.sys.Fs } fails { AppError } {
+    let text: str = read_text_req(path.clone())?
+    let doc: PACasesDoc = try { std.json.decode<PACasesDoc>(text)? } catch {
+        _ => fail AppError { message: "cannot parse pipeline-a cases JSON: $path" },
+    }
+    doc
+}
+
+fn pa_load_baseline(path: str) -> Option<PABaselineDoc> needs { std.sys.Fs } {
+    let text: str = read_text_opt(path) ?? return .None
+    let doc: PABaselineDoc = try { std.json.decode<PABaselineDoc>(text)? } catch { _ => return .None }
+    .Some(doc)
+}
+
+fn pa_find_baseline(doc: PABaselineDoc, id: str) -> Option<PABaselineEntry> {
+    for e in doc.cases {
+        if e.id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+fn pa_strip_cr(raw: str) -> str {
+    if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+}
+
+fn pa_mkdir(path: str) -> bool needs { std.sys.Fs } {
+    try { ensure_dir(path)?; true } catch { _ => false }
+}
+
+fn pa_write_text(path: str, text: str) -> () needs { std.sys.Fs } fails { AppError } {
+    let parent: str = parent_dir(path.clone())
+    ensure_dir(parent)?
+    write_text_atomic(path, text)?
+}
+
+struct PARunCase {
+    case: PACase,
+    dir: str,
+    out_srt: str,
+    work_dir: str,
+    wav_path: str,
+}
+
+// ---------- suite runner ----------
+
+fn pa_run_suite() -> u64 needs { std.sys.Host } {
+    let root_opt: Option<str> = pa_root()
+    let root: str = match root_opt {
+        .Some(r) => r,
+        .None => {
+            std.sys.Stdio.eprintln("pipeline-a: SKIP (run from repo root; tests/pipeline-a/cases.json not found)")
+            return 0u64
+        },
+    }
+    let cases_path: str = pa_path(root.clone(), "tests/pipeline-a/cases.json".clone())
+    let baseline_path: str = pa_path(root.clone(), "tests/pipeline-a/baseline.json".clone())
+    let doc_res: Result<PACasesDoc, AppError> = try { .Ok(pa_load_cases(cases_path.clone())?) } catch { e => .Err(e) }
+    let doc: PACasesDoc = match doc_res {
+        .Ok(d) => d,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("pipeline-a: FAIL ${e.message}")
+            return 1u64
+        },
+    }
+
+    // Filter cases by env PIPELINE_A_CASES.
+    let wanted_raw: str = pa_env("PIPELINE_A_CASES".clone())
+    let wanted: Vec<str> = Vec.new()
+    if wanted_raw.len() > 0 {
+        for s in wanted_raw.split(",") {
+            let t: str = std.text.trim(s).clone()
+            if t.len() > 0 { wanted.push(t) }
+        }
+    }
+    let selected: Vec<PACase> = Vec.new()
+    for c in doc.cases.clone() {
+        let take: bool = wanted.len() == 0
+        if !take {
+            for w in wanted.clone() { if w == c.id { take = true; break } }
+        }
+        if take { selected.push(c.clone()) }
+    }
+    if wanted.len() > 0 {
+        for w in wanted.clone() {
+            let found: bool = false
+            for c in doc.cases.clone() { if c.id == w { found = true; break } }
+            if !found {
+                std.sys.Stdio.eprintln("pipeline-a: FAIL unknown case '$w'")
+                return 1u64
+            }
+        }
+    }
+    if selected.len() == 0 { return 0u64 }
+
+    let jobs: u64 = pa_env_u64("PIPELINE_A_JOBS".clone(), 4u64)
+    let width: u64 = if jobs < 1u64 { 1u64 } else if jobs > selected.len() { selected.len() } else { jobs }
+    let require_media: bool = pa_env("PIPELINE_A_REQUIRE_MEDIA".clone()) == "1"
+    let refresh_wavs: bool = pa_env("PIPELINE_A_REFRESH_WAVS".clone()) == "1"
+    let strict_known: bool = pa_env("PIPELINE_A_STRICT_KNOWN".clone()) == "1"
+    let update_baseline: bool = pa_env("PIPELINE_A_UPDATE_BASELINE".clone()) == "1"
+
+    let wav_env: str = pa_env("PIPELINE_A_WAV_DIR".clone())
+    let wav_dir_rel: str = if wav_env.len() > 0 { wav_env } else { doc.wav_dir.clone() }
+    let wav_dir: str = pa_path(root.clone(), wav_dir_rel)
+
+    // Prepare missing WAV fixtures from source media (one-time/cached).
+    let prep_cmds: Vec<std.sys.Command> = Vec.new()
+    let prep_ids: Vec<str> = Vec.new()
+    let media_env_name: str = doc.media_env.clone()
+    let media_path_env: str = pa_env(media_env_name)
+    let media_path: str = if media_path_env.len() > 0 { media_path_env } else { pa_path(root.clone(), doc.default_media.clone()) }
+    let media_exists: bool = path_exists(media_path.clone())
+    for c in selected.clone() {
+        let wp: str = join_path(wav_dir.clone(), c.wav.clone())
+        if refresh_wavs { remove_quiet(wp.clone()) }
+        if !path_exists(wp.clone()) {
+            if media_exists {
+                if !pa_mkdir(wav_dir.clone()) {
+                    std.sys.Stdio.eprintln("pipeline-a: FAIL cannot create WAV dir: $wav_dir")
+                    return 1u64
+                }
+                let dur_ms: u64 = if c.end_ms > c.start_ms { c.end_ms - c.start_ms } else { 1u64 }
+                let cmd: std.sys.Command = std.sys.command("ffmpeg".clone())
+                std.sys.arg(mut cmd, "-nostdin".clone())
+                std.sys.arg(mut cmd, "-v".clone())
+                std.sys.arg(mut cmd, "error".clone())
+                std.sys.arg(mut cmd, "-y".clone())
+                std.sys.arg(mut cmd, "-ss".clone())
+                std.sys.arg(mut cmd, format_seconds_precise(c.start_ms))
+                std.sys.arg(mut cmd, "-t".clone())
+                std.sys.arg(mut cmd, format_seconds_precise(dur_ms))
+                std.sys.arg(mut cmd, "-i".clone())
+                std.sys.arg(mut cmd, media_path.clone())
+                std.sys.arg(mut cmd, "-vn".clone())
+                std.sys.arg(mut cmd, "-map".clone())
+                std.sys.arg(mut cmd, "0:a:0".clone())
+                std.sys.arg(mut cmd, "-ac".clone())
+                std.sys.arg(mut cmd, "1".clone())
+                std.sys.arg(mut cmd, "-ar".clone())
+                std.sys.arg(mut cmd, "16000".clone())
+                std.sys.arg(mut cmd, "-c:a".clone())
+                std.sys.arg(mut cmd, "pcm_s16le".clone())
+                std.sys.arg(mut cmd, wp.clone())
+                prep_cmds.push(cmd)
+                prep_ids.push(c.id.clone())
+            }
+        }
+    }
+    if prep_cmds.len() > 0 {
+        std.sys.Stdio.eprintln("pipeline-a: extracting ${prep_cmds.len()} WAV fixture(s) from media...")
+        let outs: Vec<std.sys.Output> = try { std.sys.run_batch(prep_cmds, width)? } catch {
+            e => { std.sys.Stdio.eprintln("pipeline-a: FAIL WAV prep batch error: $e"); return 1u64 },
+        }
+        for i in 0..outs.len() {
+            let ok: bool = match outs[i].status { .Code { code } => code == 0, _ => false }
+            if !ok || outs[i].timed_out {
+                std.sys.Stdio.eprintln("pipeline-a: FAIL WAV extraction for ${prep_ids[i]}: ${pa_short(outs[i].stderr.clone(), 200)}")
+                return 1u64
+            }
+        }
+        for c in selected.clone() {
+            let wp: str = join_path(wav_dir.clone(), c.wav.clone())
+            if !path_exists(wp.clone()) {
+                if require_media {
+                    std.sys.Stdio.eprintln("pipeline-a: FAIL WAV fixture missing after prep: $wp")
+                    return 1u64
+                }
+            }
+        }
+    }
+
+    // Build runnable list (cases with WAV available).
+    let runs: Vec<PARunCase> = Vec.new()
+    let skipped: Vec<str> = Vec.new()
+    let eval_bin: str = pa_path(root.clone(), "bin/audio-eval".clone())
+    for c in selected.clone() {
+        let wp: str = join_path(wav_dir.clone(), c.wav.clone())
+        if !path_exists(wp.clone()) {
+            if require_media {
+                std.sys.Stdio.eprintln("pipeline-a: FAIL missing WAV fixture for ${c.id}: $wp (source media missing: $media_path)")
+                return 1u64
+            }
+            skipped.push(c.id.clone())
+            continue
+        }
+        if !path_exists(eval_bin.clone()) {
+            std.sys.Stdio.eprintln("pipeline-a: FAIL helper missing: $eval_bin (build with: blood build subtitleme.audio_eval.main -o bin/audio-eval)")
+            return 1u64
+        }
+        let dir: str = pa_path(root.clone(), ".tmp/pipeline-a/${c.id}".clone())
+        remove_dir_quiet(dir.clone())
+        if !pa_mkdir(dir.clone()) {
+            std.sys.Stdio.eprintln("pipeline-a: FAIL cannot create case dir: $dir")
+            return 1u64
+        }
+        let out_srt: str = join_path(dir.clone(), "out.srt")
+        let work_dir: str = join_path(dir.clone(), "work")
+        runs.push(PARunCase { case: c.clone(), dir: dir.clone(), out_srt: out_srt.clone(), work_dir: work_dir.clone(), wav_path: wp.clone() })
+    }
+    for id in skipped {
+        std.sys.Stdio.eprintln("SKIP  $id (WAV fixture missing; source media missing)")
+    }
+    if runs.len() == 0 { return 0u64 }
+
+    let cmds: Vec<std.sys.Command> = Vec.new()
+    for r in runs.clone() {
+        let cmd: std.sys.Command = std.sys.command(eval_bin.clone())
+        std.sys.arg(mut cmd, r.wav_path.clone())
+        std.sys.arg(mut cmd, "--from".clone())
+        std.sys.arg(mut cmd, "ru".clone())
+        std.sys.arg(mut cmd, "--out".clone())
+        std.sys.arg(mut cmd, r.out_srt.clone())
+        std.sys.arg(mut cmd, "--work-dir".clone())
+        std.sys.arg(mut cmd, r.work_dir.clone())
+        std.sys.in_dir(mut cmd, root.clone())
+        let timeout_s: u64 = r.case.max_wall_s + 120u64
+        std.sys.timeout(mut cmd, timeout_s * 1_000_000_000u64)
+        cmds.push(cmd)
+    }
+    std.sys.Stdio.eprintln("pipeline-a: running ${runs.len()} audio-core case(s), jobs=$width")
+    let outs: Vec<std.sys.Output> = try { std.sys.run_batch(cmds, width)? } catch {
+        e => { std.sys.Stdio.eprintln("pipeline-a: FAIL audio-core batch error: $e"); return 1u64 },
+    }
+    if outs.len() != runs.len() {
+        std.sys.Stdio.eprintln("pipeline-a: FAIL batch returned ${outs.len()} results for ${runs.len()} cases")
+        return 1u64
+    }
+
+    let old_baseline: Option<PABaselineDoc> = pa_load_baseline(baseline_path.clone())
+    let mut_new_entries: Vec<PABaselineEntry> = Vec.new()
+    let failures: u64 = 0
+    let known: u64 = 0
+    for i in 0..runs.len() {
+        let r: PARunCase = runs[i].clone()
+        let o: std.sys.Output = outs[i].clone()
+        let log: str = "${o.stdout}\n${o.stderr}".clone()
+        try { pa_write_text(join_path(r.dir.clone(), "audio-eval.log".clone()), log)? } catch { _ => () }
+        let exit_ok: bool = match o.status { .Code { code } => code == 0, _ => false }
+        let errors: Vec<str> = Vec.new()
+        if !exit_ok { errors.push("audio-eval exited non-zero: ${pa_short(o.stderr.clone(), 180)}".clone()) }
+        if o.timed_out { errors.push("audio-eval timed out".clone()) }
+        if o.elapsed_ms > r.case.max_wall_s * 1000u64 {
+            errors.push("wall ${o.elapsed_ms}ms > budget ${r.case.max_wall_s * 1000u64}ms".clone())
+        }
+        let cues: Vec<Cue> = if path_exists(r.out_srt.clone()) {
+            let text: str = read_text_or(r.out_srt.clone(), "".clone())
+            parse_srt_asis(text)
+        } else {
+            Vec.new()
+        }
+        let assert_errs: Vec<str> = pa_assert_case(r.case.clone(), cues.clone())
+        for e in assert_errs { errors.push(e.clone()) }
+        let needle_count: u64 = r.case.required.len()
+        let mut_found: u64 = 0
+        for req in r.case.required.clone() {
+            let need: str = pa_norm(req.text.clone())
+            let at_rel: i64 = req.at_ms.to_i64() - r.case.start_ms.to_i64()
+            let mut_ok: bool = false
+            for cue in cues.clone() {
+                if need.len() > 0 && pa_norm(cue.source.clone()).contains(need.clone()) &&
+                    cue.start_ms.to_i64() <= at_rel + PA_TIME_TOL_MS && cue.end_ms.to_i64() >= at_rel - PA_TIME_TOL_MS {
+                    mut_ok = true; break
+                }
+            }
+            if mut_ok { mut_found += 1 }
+        }
+        let mut_forb: u64 = 0
+        for f in r.case.forbidden.clone() {
+            let ftext: str = pa_norm(f.text.clone())
+            let fword: str = if f.word.len() > 0 { pa_norm(f.word.clone()) } else { "".clone() }
+            let mut_any: Vec<str> = Vec.new()
+            for a in f.any.clone() { let na: str = pa_norm(a.clone()); if na.len() > 0 { mut_any.push(na) } }
+            for cue in cues.clone() {
+                let nc: str = pa_norm(cue.source.clone())
+                let mut_hit: bool = false
+                if ftext.len() > 0 && nc.contains(ftext.clone()) { mut_hit = true }
+                if !mut_hit && fword.len() > 0 {
+                    for tok in pa_tokens(cue.source.clone()) { if tok == fword { mut_hit = true; break } }
+                }
+                if !mut_hit { for a in mut_any.clone() { if nc.contains(a.clone()) { mut_hit = true; break } } }
+                if mut_hit { mut_forb += 1 }
+            }
+        }
+
+        // Baseline regression checks.
+        if old_baseline is .Some(base_doc) {
+            match pa_find_baseline(base_doc, r.case.id.clone()) {
+                .Some(b) => {
+                    if mut_found < b.required_found {
+                        errors.push("baseline regression: required_found $mut_found < ${b.required_found}".clone())
+                    }
+                    if mut_forb > b.forbidden_hits {
+                        errors.push("baseline regression: forbidden_hits $mut_forb > ${b.forbidden_hits}".clone())
+                    }
+                },
+                .None => (),
+            }
+        }
+
+        let is_known: bool = errors.len() > 0 && r.case.known_issue.len() > 0
+        let failed: bool = errors.len() > 0 && (!is_known || strict_known)
+        if failed { failures += 1 }
+        if is_known && !strict_known { known += 1 }
+        let status: str = if errors.len() == 0 { "PASS".clone() } else if is_known && !strict_known { "KNOWN".clone() } else { "FAIL".clone() }
+        std.sys.Stdio.eprintln("${status}  ${r.case.id}  req=$mut_found/$needle_count forbidden=$mut_forb cues=${cues.len()} wall=${o.elapsed_ms}ms  [${r.dir}]")
+        if r.case.known_issue.len() > 0 && errors.len() > 0 {
+            std.sys.Stdio.eprintln("      known issue: ${r.case.known_issue}")
+        }
+        for e in errors.clone() { std.sys.Stdio.eprintln("      - $e") }
+        mut_new_entries.push(PABaselineEntry {
+            id: r.case.id.clone(),
+            required_found: mut_found,
+            required_total: needle_count,
+            forbidden_hits: mut_forb,
+            cues: cues.len(),
+            wall_ms: o.elapsed_ms,
+        })
+    }
+
+    if update_baseline {
+        if failures > 0 {
+            std.sys.Stdio.eprintln("pipeline-a: baseline NOT updated because $failures case(s) failed")
+        } else {
+            let merged: Vec<PABaselineEntry> = Vec.new()
+            if old_baseline is .Some(old) {
+                for e in old.cases {
+                    let mut_replaced: bool = false
+                    for n in mut_new_entries.clone() {
+                        if n.id == e.id { merged.push(n.clone()); mut_replaced = true; break }
+                    }
+                    if !mut_replaced { merged.push(e.clone()) }
+                }
+            }
+            for n in mut_new_entries {
+                let present: bool = false
+                for e in merged.clone() { if e.id == n.id { present = true; break } }
+                if !present { merged.push(n.clone()) }
+            }
+            let new_doc: PABaselineDoc = PABaselineDoc { version: 2u64, cases: merged }
+            try { pa_write_text(baseline_path.clone(), std.json.encode_pretty<PABaselineDoc>(new_doc))? } catch {
+                e => std.sys.Stdio.eprintln("pipeline-a: warning: could not write baseline: ${e.message}"),
+            }
+            std.sys.Stdio.eprintln("pipeline-a: baseline updated: $baseline_path")
+        }
+    }
+
+    std.sys.Stdio.eprintln("pipeline-a [audio-core]: cases=${runs.len()} failures=$failures known=$known")
+    if failures > 0 { 1u64 } else { 0u64 }
+}
+
+test "pipeline-a audio extraction regression suite" {
+    provide { std.sys.Host } {
+        let code: u64 = pa_run_suite()
+        assert code == 0u64
+    }
+}
+
+test "pipeline-a helper normalization and assertions" {
+    assert pa_norm("  Привет, Ёжик!  ") == "привет ежик"
+    assert pa_norm("Ну, ребята, давай, жги!") == "ну ребята давай жги"
+    let toks = pa_tokens("Таня, аня!")
+    assert toks.len() == 2
+    assert toks[0] == "таня"
+    assert toks[1] == "аня"
+
+    let c: PACase = PACase {
+        id: "t".clone(), description: "".clone(), wav: "".clone(),
+        start_ms: 1000, end_ms: 3000, max_wall_s: 10, max_cue_ms: 1500,
+        max_cue_chars: 20, min_cues: 1, known_issue: "".clone(),
+        required: Vec.new(), forbidden: Vec.new(), separate: Vec.new(),
+    }
+    let cues: Vec<Cue> = Vec.new()
+    cues.push(new_cue(1, 0, 1000, "Таня пришла.".clone()))
+    let reqs: Vec<PARequired> = Vec.new()
+    reqs.push(PARequired { text: "Таня пришла".clone(), at_ms: 1500 })
+    let forb: Vec<PAForbidden> = Vec.new()
+    forb.push(PAForbidden { text: "".clone(), word: "аня".clone(), any: Vec.new(), reason: "truncation".clone() })
+    c.required = reqs
+    c.forbidden = forb
+    let errs = pa_assert_case(c.clone(), cues.clone())
+    assert errs.len() == 0
+
+    let bad: Vec<Cue> = Vec.new()
+    bad.push(new_cue(1, 0, 1000, "аня пришла".clone()))
+    let errs2 = pa_assert_case(c, bad)
+    assert errs2.len() >= 1
+}
