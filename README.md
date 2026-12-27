@@ -7,6 +7,7 @@ Personal CLI tools written in **Blood** for subtitles, split into **independent 
 | `generate` | video with audio | **refined original-language dialogue-only `.srt`** | Audio → best source subtitles: VAD-windowed Whisper, dialogue-only filtering, source glossary + LLM proofreading. No translation, no muxing. |
 | `translate` | existing subtitles (`.srt`, `.ass/.ssa/.vtt`, or embedded text track in `.mkv`) | **translated `.srt`** | Translates every existing cue as-is. No audio analysis, no filtering, no SDH stripping, no proofreading. Builds source context + target brief purely from subtitle text to translate as well as possible. No muxing. |
 | `mux` | video + subtitle `.srt` + language | verified MKV copy | Delivery only: adds the SRT as a track, preserves streams/chapters/attachments, verifies, atomic publish. No audio/LLM. |
+| `burn` | video + two subtitle files | re-encoded MKV with burned subtitles | Delivery only: burns primary subtitles at the bottom and secondary subtitles above them (smaller fonts), H.264 video + copied audio, atomic publish. No audio/LLM. |
 
 The generated `.srt` is an ordinary subtitle file: feed it to `translate`, edit it first, or use it elsewhere. If subtitles already exist (sidecar or embedded), skip `generate` entirely.
 
@@ -34,6 +35,10 @@ Everything is assembled inside this repository. `./subtitleme` is a launcher tha
 # Delivery: put an SRT into an MKV copy
 ./subtitleme mux 'Gor`ko_2013_BDRip_by_Dalemake.mkv' 'Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt' --lang en
 # -> Gor`ko_2013_BDRip_by_Dalemake.en.mkv (source untouched)
+
+# Delivery: burn two subtitle languages into a re-encoded MKV (primary bottom, secondary above)
+./subtitleme burn 'Gor`ko_2013_BDRip_by_Dalemake.mkv' 'Gor`ko_2013_BDRip_by_Dalemake.ru.srt' 'Gor`ko_2013_BDRip_by_Dalemake.ru.zh-Hans.srt' --langs ru,zh-Hans
+# -> Gor`ko_2013_BDRip_by_Dalemake.ru.zh-Hans.burn.mkv
 
 ./subtitleme doctor
 ./subtitleme --help
@@ -111,6 +116,21 @@ One key file per target; changing target only affects that target folder; `--ref
 - Validates the SRT, adds one track with language/title, preserves source streams/chapters/attachments, verifies stream inventory + extracted subtitle text round-trip, publishes atomically.
 - Default output `<video-stem>.<lang>.mkv` beside the video; `--in-place` replaces only after verification; `--overwrite` allows replacing an existing output.
 
+## `burn` — two subtitle languages burned into the video
+
+```sh
+./subtitleme burn <video.mkv> <primary.srt> <secondary.srt> \
+  [--langs <primary>,<secondary>] [-o out.mkv] [--overwrite] \
+  [--primary-size 18] [--secondary-size 14] [--bottom-margin 8] [--gap 4]
+```
+
+- **Primary** subtitles are rendered at the bottom; **secondary** subtitles are stacked above them with smaller fonts. Output has **no soft subtitle tracks**.
+- Accepts `.srt`, `.ass`/`.ssa`, `.vtt` inputs (non-SRT converted to staged SRT via ffmpeg first).
+- Re-encodes video with `libx264` (`veryfast`, CRF 20) and copies audio streams; MKV only. Writes a temp file, verifies streams/duration/H.264/absence of soft subtitles, then atomically publishes; source video is untouched.
+- Font auto-selects `Noto Sans CJK SC` when either language/subtitle contains CJK (also covers Cyrillic/Latin), else `DejaVu Sans`.
+- Default output `<video-stem>.<primary>.<secondary>.burn.mkv` when `--langs` is given, else `<video-stem>.burn.mkv`.
+- Layout calibration: `scripts/burn-calibration.sh <video> <primary.srt> <secondary.srt> [seconds ...]` renders stills with the same style defaults without encoding the full film.
+
 ## Backend and providers
 
 | Seam | First implementation | Alternatives |
@@ -138,11 +158,11 @@ src/
   context.blood                  generated-dialogue + existing-subtitles context/brief prompts
   translate.blood                translation prompts/parsing/validation (SDH/lyrics/dash aware)
   dialogue.blood                 ASR cue building + dialogue-only filtering (generate only)
-  media.blood  mux.blood         probe/extract + mux/verify/run_mux
+  media.blood  mux.blood  burn.blood  probe/extract + mux/verify + burn-in
   audio*.blood  llm*.blood       AudioIntel / LlmBackend services + providers
   srt.blood  util.blood  *_tests.blood
 native/sm_audio.{h,c}            C shim for whisper.cpp + sherpa-onnx
-scripts/bootstrap.sh  scripts/smoke.sh  scripts/blood-cc.sh
+scripts/bootstrap.sh  scripts/smoke.sh  scripts/blood-cc.sh  scripts/burn-calibration.sh
 tools/mock_llm.py                dev-only mock OpenAI server for smoke tests
 config.example.toml  blood-lint.json  README.md  AGENTS.md  docs/
 ```
@@ -156,10 +176,10 @@ export BLOOD_PKG_CACHE=/tmp/opencode/subtitleme-pkg-cache
 export BLOOD_CC="$PWD/scripts/blood-cc.sh"      # adds local rpath on link steps
 unset LD_LIBRARY_PATH
 blood check
-BLOOD_NO_VERDICT_CACHE=1 blood test             # 35 tests, all native
+BLOOD_NO_VERDICT_CACHE=1 blood test             # 47 tests, all native
 blood lint                                      # 0 findings
 blood build subtitleme.main -o ./bin/subtitleme
-scripts/smoke.sh                                # synthetic chain: generate -> translate -> mux + embedded + preview + cache
+scripts/smoke.sh                                # synthetic chain: generate -> translate -> mux -> burn + embedded + preview + cache
 scripts/pipeline-a-tests.sh --mode mock         # real toy-film audio clips -> actual generate (mock LLM, free)
 scripts/pipeline-a-tests.sh --mode live         # same with real DeepSeek; checks source-subtitle quality vs baseline
 ```
@@ -172,8 +192,9 @@ scripts/pipeline-a-tests.sh --mode live         # same with real DeepSeek; check
 
 `Gor`ko_2013_BDRip_by_Dalemake.mkv` (repo root): ~100 min, MPEG-4 video + AC3 5.1 audio, no subtitles, originally Russian. The separated commands ran cold on it with real DeepSeek:
 
-- `generate --from ru` (~23 min cold): **`Gor`ko_2013_BDRip_by_Dalemake.ru.srt`** — 1366 refined source cues (149 proofread corrections, 18 chunks, 0 fallbacks), glossary 15 KB.
-- `translate ... --to en` (2m39s): **`Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt`** — 1366 cues, 0 missing, context+brief built from subtitle text.
-- `mux ... --lang en` (2.1 s): **`Gor`ko_2013_BDRip_by_Dalemake.en.mkv`** — verified video + AC3 + `subrip` English track; source untouched.
+- `generate --from ru`: **`Gor`ko_2013_BDRip_by_Dalemake.ru.srt`** — 1543 refined source cues (dense-window ASR split included), focused `жги` repair, 20 proofreading chunks/0 fallbacks.
+- `translate ... --to en`: **`Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt`** — 1543 cues, 0 missing, context+brief built from subtitle text.
+- `translate ... --to zh-Hans`: **`Gor`ko_2013_BDRip_by_Dalemake.ru.zh-Hans.srt`** — 1543 cues, 0 missing, 57 long lines flagged.
+- `mux` / `burn`: final MKV delivery with soft or burned-in tracks; source untouched.
 
 Details and earlier findings (including the 3:50–4:20 whole-film Whisper-loop fix): [docs/toy-run.md](docs/toy-run.md), [docs/development.md](docs/development.md).

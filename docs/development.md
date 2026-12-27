@@ -71,9 +71,11 @@ scripts/pipeline-a-tests.sh --mode live   # real clips, real DeepSeek, baseline-
 - Diarization guard: collapse only if `n_spk > 40` or (`n_turns >= 20` and `n_spk*4 > n_turns`). Small clips (2 speakers/3 turns) are kept; full toy film (623 clusters/1780 turns) collapses to UNKNOWN.
 - Generic content with a 3-token sentence like "a, da, chut-chut" no longer leaks into final subtitles via loop filters; classifier batches 12k chars.
 
+- `burn` command (`src/burn.blood`): explicit `<video> <primary.srt> <secondary.srt>`, MKV only, no LLM/audio; `.ass/.ssa/.vtt` converted with existing ffmpeg helper; chained `subtitles` filters with primary bottom `FontSize=18/MarginV=8` and secondary above `FontSize=14/MarginV=bottom+2*primary+gap` (default 48); `libx264 -preset veryfast -crf 20 -pix_fmt yuv420p`, audio `-c:a copy`, `-sn -dn`, chapters/metadata preserved; temp `.subtitleme.tmp.mkv` verified via ffprobe (H.264, audio count, duration within 2s, no subtitle streams) then renamed; staging `.subtitleme/burn/<out-stem>/`. `scripts/burn-calibration.sh` renders PNG stills with the same style defaults for visual sign-off; smoke runs a black synthetic 4s clip with two SRTs and checks both burned bands + no soft subtitles + overwrite refusal.
+
 ## Observed runs
 
-- **Smoke suite (`scripts/smoke.sh`)**: passes in ~15–25 s with mock LLM (generate refined + raw, translate generated + embedded, cache reuse, mux, preview).
+- **Smoke suite (`scripts/smoke.sh`)**: passes in ~25–35 s with mock LLM (generate refined + raw, translate generated + embedded, cache reuse, mux, burn with band/layout pixel check, preview).
 - **Synthetic live DeepSeek (new commands)**:
   - `generate synth.mkv --from en`: ~8 s; 3 cues; glossary 1925 bytes; proofreading 1 chunk; refined English SRT (`Good evening, we need to talk about what happened yesterday.`).
   - `translate synth.en.srt --to ru`: ~6 s; context 1674 B; brief 3712 B; natural Russian (e.g. `Добрый вечер, нам нужно поговорить о том, что произошло вчера.`).

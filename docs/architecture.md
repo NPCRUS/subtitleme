@@ -1,11 +1,12 @@
 # Architecture
 
-Three independent commands, no automatic chaining. Each command has its own inputs, outputs and internal cache; the subtitle `.srt` is the contract between them.
+Four independent commands, no automatic chaining. Each command has its own inputs, outputs and internal behavior; the subtitle `.srt` is the contract between `generate`, `translate`, `mux` and `burn`.
 
 ```text
 A. generate   video.mkv (audio) ──► refined, dialogue-only ORIGINAL-LANGUAGE SRT
 B. translate  existing subtitles ──► TARGET-LANGUAGE SRT (as-is cues, context-driven translation)
 C. mux        video.mkv + SRT    ──► verified MKV copy with the subtitle track added
+D. burn       video.mkv + 2 SRTs ──► re-encoded MKV with both subtitles burned in
 ```
 
 ## `generate` — audio → original-language SRT
@@ -88,6 +89,22 @@ final.json
 - Default output `<video-stem>.<lang>.mkv`; `--in-place` replaces the source only after verification; `--overwrite` allows replacing an existing output; `--default-track`, `--track-title`.
 - No audio analysis, no LLM, no translation.
 
+## `burn` — two subtitle languages hardcoded
+
+```text
+video.mkv + primary.srt + secondary.srt
+  → validate inputs / convert .ass/.ssa/.vtt to staged SRT (ffmpeg)
+  → burn primary (bottom) + secondary (above) with chained libass `subtitles` filters
+  → libx264 re-encode + audio stream copy (MKV)
+  → verify H.264, stream inventory, duration, no soft subtitle tracks
+  → atomic publish (temp file → rename)
+```
+
+- No `AudioIntel`, no `LlmBackend`, no network; only ffmpeg/ffprobe + filesystem. Same service isolation as `mux`.
+- Defaults: primary font 18 at bottom (`MarginV=8`), secondary font 14 above (`MarginV = bottom_margin + 2*primary_size + gap`, gap 4 ⇒ 48), white text with black outline, auto font `Noto Sans CJK SC` if either language/subtitles contains CJK else `DejaVu Sans`. Overridable via `--primary-size`, `--secondary-size`, `--bottom-margin`, `--gap`; explicit files only (no embedded track selection); MKV only.
+- Supports `.srt`, `.ass`/`.ssa`, `.vtt` inputs; output has original video re-encoded and all source audio streams copied, no soft sub/data streams, chapters/metadata preserved where ffmpeg supports.
+- Calibration helper `scripts/burn-calibration.sh` renders stills with the same default style for visual review.
+
 ## Services and providers
 
 - `AudioIntel` (VAD/ASR/diarization/tagging): only `generate`. First layer `AudioIntel.Native` via Blood FFI → `native/sm_audio.c` → whisper.cpp Vulkan + sherpa-onnx CPU.
@@ -107,6 +124,6 @@ final.json
 | `dialogue.blood` | cue building + dialogue-only filtering (generate only) |
 | `context.blood` | generated-dialogue + existing-subtitle context/brief prompts and map-reduce drivers |
 | `translate.blood` | translation prompts, parsing, validation (incl. dash layout) |
-| `media.blood`, `mux.blood` | probe/extraction + mux/verify/`run_mux` |
+| `media.blood`, `mux.blood`, `burn.blood` | probe/extraction + mux/verify + dual-subtitle burn-in |
 | `config.blood`, `main.blood` | CLI parsing/help/paths and per-command service wiring |
 | `audio*.blood`, `llm*.blood` | service seams and current providers |

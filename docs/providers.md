@@ -1,12 +1,13 @@
 # Providers
 
-SubtitleMe has two pluggable Blood service seams. The three commands use them independently:
+SubtitleMe has two pluggable Blood service seams. The four commands use them independently:
 
 | Command | Needs `AudioIntel` | Needs `LlmBackend` | Needs neither |
 |---|---|---|---|
 | `generate` | yes (VAD, ASR, diarization, tagging) | yes (dialogue classifier, source glossary/context, source proofreading) | — |
 | `translate` | **no** | yes (source context, target brief, chunk translation) | — |
 | `mux` | no | no | ffprobe/ffmpeg/mkvmerge only |
+| `burn` | no | no | ffprobe/ffmpeg only |
 
 `dispatch_translate` provides only `http` + `Llm.OpenAiCompat`; it does not wire NativeAudio, Arena or AudioIntel. This is the compile/runtime guarantee that translation never touches audio.
 

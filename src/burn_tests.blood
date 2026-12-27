@@ -1,0 +1,28 @@
+namespace subtitleme
+
+test "burn output naming, font choice and layout defaults" {
+    let cfg = default_config()
+    cfg.input = "movies/Film.mkv".clone()
+    cfg.language = "ru".clone()
+    cfg.language2 = "zh-Hans".clone()
+    assert burn_output_mkv(cfg) == "movies/Film.ru.zh-Hans.burn.mkv"
+    assert burn_secondary_margin(cfg) == 48
+    let font = burn_font_family(cfg, "Привет".clone(), "你好".clone())
+    assert font == "Noto Sans CJK SC"
+    let vf = burn_filter_graph(cfg, font.clone())
+    assert vf.contains("subtitles=primary.srt")
+    assert vf.contains("subtitles=secondary.srt")
+    assert vf.contains("FontSize=18")
+    assert vf.contains("FontSize=14")
+    assert vf.contains("MarginV=8")
+    assert vf.contains("MarginV=48")
+    let cfg2 = default_config()
+    cfg2.input = "film.mkv".clone()
+    assert burn_output_mkv(cfg2) == "film.burn.mkv"
+    assert burn_font_family(cfg2, "Hello".clone(), "Привет".clone()) == "DejaVu Sans"
+    cfg2.burn_primary_size = 16
+    cfg2.burn_secondary_size = 12
+    cfg2.burn_bottom_margin = 6
+    cfg2.burn_gap = 5
+    assert burn_secondary_margin(cfg2) == 43
+}

@@ -1,0 +1,187 @@
+namespace subtitleme
+
+// ============================================================================
+// burn: two existing subtitle files -> re-encoded MKV with subtitles hardcoded
+// ============================================================================
+
+fn burn_is_srt(path: str) -> bool {
+    path.ends_with(".srt") || path.ends_with(".SRT")
+}
+
+fn burn_is_convertible(path: str) -> bool {
+    path.ends_with(".ass") || path.ends_with(".ssa") || path.ends_with(".vtt") ||
+        path.ends_with(".ASS") || path.ends_with(".SSA") || path.ends_with(".VTT")
+}
+
+pub fn burn_has_cjk(text: str) -> bool {
+    for c in text.chars() {
+        if (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0xAC00 && c <= 0xD7A3) {
+            return true
+        }
+    }
+    false
+}
+
+/// Picks a font that covers both burned languages. Noto Sans CJK SC also covers Cyrillic/Latin.
+pub fn burn_font_family(cfg: Config, primary_text: str, secondary_text: str) -> str {
+    let l1: str = cfg.language.clone()
+    let l2: str = cfg.language2.clone()
+    let cjk_lang: bool = l1.starts_with("zh") || l1 == "ja" || l1 == "ko" ||
+        l2.starts_with("zh") || l2 == "ja" || l2 == "ko"
+    if cjk_lang || burn_has_cjk(primary_text) || burn_has_cjk(secondary_text) {
+        "Noto Sans CJK SC".clone()
+    } else {
+        "DejaVu Sans".clone()
+    }
+}
+
+/// Bottom margin of the secondary band in libass style units, leaving room for two primary lines.
+pub fn burn_secondary_margin(cfg: Config) -> u64 {
+    cfg.burn_bottom_margin + cfg.burn_primary_size * 2u64 + cfg.burn_gap
+}
+
+pub fn burn_filter_graph(cfg: Config, font: str) -> str {
+    let pstyle: str = "FontName=$font,FontSize=${cfg.burn_primary_size},Outline=1.0,Shadow=0,Alignment=2,MarginV=${cfg.burn_bottom_margin},MarginL=12,MarginR=12,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1"
+    let sm: u64 = burn_secondary_margin(cfg.clone())
+    let sstyle: str = "FontName=$font,FontSize=${cfg.burn_secondary_size},Outline=0.9,Shadow=0,Alignment=2,MarginV=$sm,MarginL=12,MarginR=12,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1"
+    "subtitles=primary.srt:force_style='$pstyle',subtitles=secondary.srt:force_style='$sstyle'".clone()
+}
+
+fn burn_abs(path: str) -> str needs { std.sys.FsSys } fails { AppError } {
+    if path.starts_with("/") { return path.clone() }
+    let cwd: str = try { std.sys.cwd()? } catch { _ => fail AppError { message: "cannot determine current working directory" } }
+    if cwd == "/" { return "/$path".clone() }
+    join_path(cwd, path)
+}
+
+fn stage_burn_srt(source: str, dest: str) -> Vec<Cue> needs { std.sys.Fs, std.sys.Process } fails { AppError } {
+    if !path_exists(source.clone()) { fail AppError { message: "subtitle file not found: $source" } }
+    if burn_is_srt(source.clone()) {
+        let txt: str = read_text_req(source.clone())?
+        if std.text.trim(txt.clone()).len() == 0 { fail AppError { message: "subtitle file is empty: $source" } }
+        write_text_atomic(dest.clone(), txt)?
+    } else if burn_is_convertible(source.clone()) {
+        convert_subtitle_to_srt(source.clone(), dest.clone())?
+    } else {
+        fail AppError { message: "unsupported subtitle format: $source (use .srt, .ass/.ssa, or .vtt)" }
+    }
+    let staged_text: str = read_text_req(dest.clone())?
+    let cues: Vec<Cue> = parse_srt_asis(staged_text)
+    if cues.len() == 0 { fail AppError { message: "no valid subtitle cues in $source" } }
+    cues
+}
+
+fn max_cue_end(cues: Vec<Cue>) -> u64 {
+    let mx: u64 = 0
+    for c in cues { if c.end_ms > mx { mx = c.end_ms } }
+    mx
+}
+
+fn probe_video_codec(path: str) -> str needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-v".clone(), "error".clone(), "-select_streams".clone(), "v:0".clone(),
+        "-show_entries".clone(), "stream=codec_name".clone(), "-of".clone(), "default=nw=1:nk=1".clone(),
+        path.clone(),
+    ]
+    let r: ToolResult = run_tool("ffprobe".clone(), args)
+    if r.ok { std.text.trim(r.stdout).clone() } else { "".clone() }
+}
+
+pub fn preflight_burn(cfg: Config) -> Option<str> needs { std.sys.Fs } {
+    if !path_exists(cfg.input.clone()) { return .Some("video file not found: ${cfg.input}") }
+    if !path_exists(cfg.input2.clone()) { return .Some("primary subtitle file not found: ${cfg.input2}") }
+    if !path_exists(cfg.input3.clone()) { return .Some("secondary subtitle file not found: ${cfg.input3}") }
+    .None
+}
+
+/// Step D: burn two subtitle files into an H.264 MKV. Primary is at the bottom, secondary above.
+pub fn run_burn(cfg: Config) -> () needs { std.sys.FsSys, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    if preflight_burn(cfg.clone()) is .Some(msg) { fail error(msg) }
+    let video: str = cfg.input.clone()
+    let primary: str = cfg.input2.clone()
+    let secondary: str = cfg.input3.clone()
+    let out_path: str = burn_output_mkv(cfg.clone())
+    if out_path == video { fail error("burn output cannot replace the input video; choose -o/--output") }
+    if !cfg.overwrite && path_exists(out_path.clone()) {
+        fail error("output already exists: $out_path (use --overwrite or choose --output)")
+    }
+    let info: MediaInfo = probe_media(video.clone())?
+    if info.total_streams <= info.audio.len() + info.subtitles.len() {
+        fail error("input has no video stream: $video")
+    }
+
+    let out_abs: str = burn_abs(out_path.clone())?
+    let out_dir: str = parent_dir(out_abs.clone())
+    ensure_dir(out_dir.clone())?
+    let stage: str = join_path(out_dir.clone(), join_path(".subtitleme/burn", stem_name(out_path.clone())))
+    ensure_dir(stage.clone())?
+    let primary_staged: str = join_path(stage.clone(), "primary.srt")
+    let secondary_staged: str = join_path(stage.clone(), "secondary.srt")
+    let primary_cues: Vec<Cue> = stage_burn_srt(primary.clone(), primary_staged.clone())?
+    let secondary_cues: Vec<Cue> = stage_burn_srt(secondary.clone(), secondary_staged.clone())?
+
+    let primary_end: u64 = max_cue_end(primary_cues.clone())
+    let secondary_end: u64 = max_cue_end(secondary_cues.clone())
+    if primary_end > info.duration_ms + 1000u64 {
+        log(cfg.clone(), "burn warning: primary subtitles end at ${format_mmss(primary_end)}, beyond video ${format_mmss(info.duration_ms)}")
+    }
+    if secondary_end > info.duration_ms + 1000u64 {
+        log(cfg.clone(), "burn warning: secondary subtitles end at ${format_mmss(secondary_end)}, beyond video ${format_mmss(info.duration_ms)}")
+    }
+
+    let p_text: str = read_text_req(primary_staged.clone())?
+    let s_text: str = read_text_req(secondary_staged.clone())?
+    let font: str = burn_font_family(cfg.clone(), p_text, s_text)
+    let vf: str = burn_filter_graph(cfg.clone(), font.clone())
+    let video_abs: str = burn_abs(video.clone())?
+    let tmp_abs: str = "$out_abs.subtitleme.tmp.mkv".clone()
+    remove_quiet(tmp_abs.clone())
+    let args: Vec<str> = [
+        "-nostdin".clone(), "-v".clone(), "error".clone(), "-y".clone(),
+        "-i".clone(), video_abs.clone(),
+        "-map".clone(), "0:v:0".clone(),
+        "-map".clone(), "0:a?".clone(),
+        "-map_chapters".clone(), "0".clone(),
+        "-map_metadata".clone(), "0".clone(),
+        "-sn".clone(), "-dn".clone(),
+        "-vf".clone(), vf,
+        "-c:v".clone(), "libx264".clone(), "-preset".clone(), "veryfast".clone(), "-crf".clone(), "20".clone(),
+        "-pix_fmt".clone(), "yuv420p".clone(),
+        "-c:a".clone(), "copy".clone(),
+        tmp_abs.clone(),
+    ]
+    log(cfg.clone(), "burn: ${file_name(video.clone())} + primary ${file_name(primary.clone())} (${primary_cues.len()} cues) + secondary ${file_name(secondary.clone())} (${secondary_cues.len()} cues)")
+    log(cfg.clone(), "burn: rendering with $font (primary ${cfg.burn_primary_size}, secondary ${cfg.burn_secondary_size}; re-encoding video, copying audio)...")
+    let r: ToolResult = run_tool_in(stage.clone(), "ffmpeg".clone(), args)
+    if !r.ok {
+        remove_quiet(tmp_abs.clone())
+        fail AppError { message: "burn failed: ${std.text.trim(r.stderr)}\n${std.text.trim(r.stdout)}" }
+    }
+
+    let out_info: MediaInfo = probe_media(tmp_abs.clone())?
+    if out_info.subtitles.len() > 0 {
+        remove_quiet(tmp_abs.clone())
+        fail error("burn verification failed: output still contains soft subtitle tracks")
+    }
+    if out_info.audio.len() != info.audio.len() {
+        remove_quiet(tmp_abs.clone())
+        fail error("burn verification failed: expected ${info.audio.len()} audio stream(s), found ${out_info.audio.len()}")
+    }
+    if out_info.total_streams != info.audio.len() + 1u64 {
+        remove_quiet(tmp_abs.clone())
+        fail error("burn verification failed: expected ${info.audio.len() + 1u64} streams, found ${out_info.total_streams}")
+    }
+    let vcodec: str = probe_video_codec(tmp_abs.clone())
+    if vcodec != "h264" {
+        remove_quiet(tmp_abs.clone())
+        fail error("burn verification failed: output video codec is '$vcodec', expected h264")
+    }
+    let dur_diff: u64 = if info.duration_ms > out_info.duration_ms { info.duration_ms - out_info.duration_ms } else { out_info.duration_ms - info.duration_ms }
+    if dur_diff > 2000u64 {
+        remove_quiet(tmp_abs.clone())
+        fail error("burn verification failed: duration differs by ${dur_diff} ms")
+    }
+    rename_file(tmp_abs, out_abs)?
+    remove_dir_quiet(stage)
+    log(cfg.clone(), "wrote $out_path (h264 video + ${out_info.audio.len()} audio stream(s), soft subtitles removed)")
+}

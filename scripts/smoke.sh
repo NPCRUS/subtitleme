@@ -106,6 +106,64 @@ grep -q "generate preview" "$SMOKE/work-prev/preview/report.html" || { echo "rep
 ffprobe -v error -show_entries stream=codec_name,width,height -of compact "$SMOKE/work-prev/preview/sample-01.mp4" | grep -q 'codec_name=h264' || { echo "preview clip is not h264"; exit 1; }
 [ "$EMB_SUM" = "$(sha256sum "$SMOKE/synth-embedded.mkv" | awk '{print $1}')" ] || { echo "preview modified source!"; exit 1; }
 
+
+echo "== burn: two subtitle languages -> re-encoded MKV with burned bands"
+ffmpeg -v error -y -f lavfi -i "color=c=black:s=640x360:r=24:d=4" -f lavfi -i "anullsrc=r=48000:cl=mono" -t 4 \
+  -c:v libx264 -preset ultrafast -crf 30 -pix_fmt yuv420p -c:a aac -shortest "$SMOKE/burnsrc.mkv"
+cat > "$SMOKE/burn-primary.srt" <<'EOF2'
+1
+00:00:00,000 --> 00:00:04,000
+PRIMARY LINE
+
+EOF2
+cat > "$SMOKE/burn-secondary.srt" <<'EOF2'
+1
+00:00:00,000 --> 00:00:04,000
+SECONDARY LINE
+
+EOF2
+BURN_SRC_SUM=$(sha256sum "$SMOKE/burnsrc.mkv" | awk '{print $1}')
+./subtitleme burn "$SMOKE/burnsrc.mkv" "$SMOKE/burn-primary.srt" "$SMOKE/burn-secondary.srt" --langs en,zh-Hans --output "$SMOKE/synth.en.zh-Hans.burn.mkv" > "$SMOKE/burn.log" 2>&1 || { cat "$SMOKE/burn.log"; exit 1; }
+[ -s "$SMOKE/synth.en.zh-Hans.burn.mkv" ] || { echo "burned MKV missing"; exit 1; }
+[ "$BURN_SRC_SUM" = "$(sha256sum "$SMOKE/burnsrc.mkv" | awk '{print $1}')" ] || { echo "burn modified source video!"; exit 1; }
+ffprobe -v error -show_entries stream=codec_type,codec_name -of compact "$SMOKE/synth.en.zh-Hans.burn.mkv" > "$SMOKE/burn-probe.txt"
+grep -q 'codec_name=h264|codec_type=video' "$SMOKE/burn-probe.txt" || { cat "$SMOKE/burn-probe.txt"; echo "burn output video is not h264"; exit 1; }
+! grep -q 'codec_type=subtitle' "$SMOKE/burn-probe.txt" || { cat "$SMOKE/burn-probe.txt"; echo "burn output still has soft subtitles"; exit 1; }
+[ "$(grep -c 'codec_type=audio' "$SMOKE/burn-probe.txt")" = "1" ] || { cat "$SMOKE/burn-probe.txt"; echo "burn audio stream missing"; exit 1; }
+if ./subtitleme burn "$SMOKE/burnsrc.mkv" "$SMOKE/burn-primary.srt" "$SMOKE/burn-secondary.srt" --output "$SMOKE/synth.en.zh-Hans.burn.mkv" > "$SMOKE/burn-again.log" 2>&1; then
+  echo "burn should refuse an existing output without --overwrite"; exit 1
+fi
+ffmpeg -v error -y -ss 1 -i "$SMOKE/burnsrc.mkv" -frames:v 1 -f rawvideo -pix_fmt rgb24 "$SMOKE/burn-src.rgb"
+ffmpeg -v error -y -ss 1 -i "$SMOKE/synth.en.zh-Hans.burn.mkv" -frames:v 1 -f rawvideo -pix_fmt rgb24 "$SMOKE/burn-out.rgb"
+python3 - "$SMOKE/burn-src.rgb" "$SMOKE/burn-out.rgb" <<'PYEOF'
+import sys
+w, h = 640, 360
+def load(p):
+    b = open(p, "rb").read()
+    return b
+def white_bands(b):
+    bottom = middle = 0
+    for y in range(h):
+        for x in range(w):
+            i = (y * w + x) * 3
+            r, g, bl = b[i], b[i+1], b[i+2]
+            if r > 225 and g > 225 and bl > 225:
+                if y >= int(h * 0.90):
+                    bottom += 1
+                elif int(h * 0.68) <= y < int(h * 0.90):
+                    middle += 1
+    return middle, bottom
+src = load(sys.argv[1])
+out = load(sys.argv[2])
+sm, sb = white_bands(src)
+om, ob = white_bands(out)
+if sm + sb != 0:
+    raise SystemExit(f"source black frame unexpectedly has white pixels: {sm}, {sb}")
+if om < 20 or ob < 20:
+    raise SystemExit(f"burned bands missing (secondary={om}, primary={ob})")
+print(f"burn bands ok: secondary_band={om} primary_band={ob}")
+PYEOF
+
 echo
-echo "PASS smoke: generate (refined/no-refine), translate (generated/embedded/cache), mux, generate --dry-run"
+echo "PASS smoke: generate (refined/no-refine), translate (generated/embedded/cache), mux, burn, generate --dry-run"
 echo "artifacts: $SMOKE"

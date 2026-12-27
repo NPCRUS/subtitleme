@@ -7,11 +7,13 @@ pub struct Config {
     pub verbose: bool,
     pub config_file: str,
     // inputs / outputs
-    pub input: str,            // generate/mux video, translate subtitle/container input
-    pub input2: str,           // mux subtitle file
+    pub input: str,            // generate/mux/burn video, translate subtitle/container input
+    pub input2: str,           // mux/burn primary subtitle file
+    pub input3: str,           // burn secondary subtitle file
     pub from: Option<str>,
     pub to: str,
-    pub language: str,         // mux --lang, canonical
+    pub language: str,         // mux/burn primary --lang/--langs, canonical
+    pub language2: str,        // burn secondary language, canonical
     pub output: Option<str>,
     pub track: Option<str>,    // translate embedded subtitle track: index or language
     pub in_place: bool,
@@ -54,6 +56,11 @@ pub struct Config {
     pub llm_timeout_seconds: u64,
     pub llm_max_retries: u64,
     pub llm_max_chunk_chars: u64,
+    // burn
+    pub burn_primary_size: u64,
+    pub burn_secondary_size: u64,
+    pub burn_bottom_margin: u64,
+    pub burn_gap: u64,
     // subtitle
     pub max_columns: u64,
 }
@@ -65,9 +72,11 @@ pub fn default_config() -> Config {
         config_file: "subtitleme.toml".clone(),
         input: "".clone(),
         input2: "".clone(),
+        input3: "".clone(),
         from: .None,
         to: "".clone(),
         language: "".clone(),
+        language2: "".clone(),
         output: .None,
         track: .None,
         in_place: false,
@@ -105,12 +114,16 @@ pub fn default_config() -> Config {
         llm_timeout_seconds: 180,
         llm_max_retries: 4,
         llm_max_chunk_chars: 6500,
+        burn_primary_size: 18,
+        burn_secondary_size: 14,
+        burn_bottom_margin: 8,
+        burn_gap: 4,
         max_columns: 0,
     }
 }
 
 pub fn help_text() -> str {
-    "SubtitleMe — two separate subtitle tools, plus delivery\n\nUsage:\n  subtitleme generate <video.mkv> --from <lang> [options]\n      Audio -> refined original-language dialogue-only SRT. No translation, no muxing.\n  subtitleme translate <subs.srt|ass|vtt|video.mkv> --to <lang> [options]\n      Existing subtitles -> translated SRT. No audio work, no source filtering.\n  subtitleme mux <video.mkv> <subtitle.srt> --lang <lang> [options]\n      Put an existing subtitle file into a verified MKV copy.\n  subtitleme doctor [--config <file>]\n  subtitleme --help | --version\n\nGenerate options:\n  --from <lang>            Source language hint (e.g. ru); Whisper auto-detects if omitted\n  --audio <index|lang>     Audio stream to transcribe\n  -o, --output <out.srt>   Output SRT (default <video>.<source-lang>.srt beside the video)\n  --dry-run                Sampled source-language preview: burned-in clips + report.html only\n  --samples <n>            Preview samples (default 4, 1..8)\n  --sample-seconds <s>     Preview clip length (default 30, 10..60)\n  --no-refine              Skip source-glossary + LLM proofreading (raw filtered ASR)\n  --refresh-refine         Rebuild source glossary + proofreading (keeps audio/ASR cache)\n  --work-dir <dir>         Cache/work directory\n\nTranslate options:\n  --to <lang>              Target language (required): en, ru, zh-Hans, cn alias, ...\n  --from <lang>            Optional source-language hint (LLM infers from text if omitted)\n  --track <index|lang>     For MKV input: embedded text subtitle track (auto if exactly one)\n  -o, --output <out.srt>   Output SRT (default <input-stem>.<to>.srt)\n  --context <file>         Optional JSON override for the automatic source context\n  --refresh-context        Regenerate context + brief + translation\n  --work-dir <dir>         Work directory\n\nMux options:\n  --lang <lang>            Language tag for the new subtitle track (required)\n  -o, --output <out.mkv>   Output MKV (default <video>.<lang>.mkv beside the video)\n  --in-place               Atomically replace the video after verification\n  --overwrite              Allow replacing an existing output MKV\n  --default-track          Mark the new subtitle track as default\n  --track-title <title>    Subtitle track title (default \"SubtitleMe <Language>\")\n\nGeneral:\n  --config <file>          Config TOML (default ./subtitleme.toml if present)\n  --llm-url <url>          OpenAI-compatible base URL\n  --llm-model <model>      LLM model name\n  --verbose                More progress details\n\nWrappers:\n  subtitleme generate film.mkv --from ru\n  subtitleme translate film.ru.srt --to en\n  subtitleme mux film.mkv film.ru.en.srt --lang en\n"
+    "SubtitleMe — separate subtitle tools, delivery and burning\n\nUsage:\n  subtitleme generate <video.mkv> --from <lang> [options]\n      Audio -> refined original-language dialogue-only SRT. No translation, no muxing.\n  subtitleme translate <subs.srt|ass|vtt|video.mkv> --to <lang> [options]\n      Existing subtitles -> translated SRT. No audio work, no source filtering.\n  subtitleme mux <video.mkv> <subtitle.srt> --lang <lang> [options]\n      Put an existing subtitle file into a verified MKV copy.\n  subtitleme burn <video.mkv> <primary.srt> <secondary.srt> [options]\n      Burn two subtitle languages into a re-encoded MKV (primary bottom, secondary above).\n  subtitleme doctor [--config <file>]\n  subtitleme --help | --version\n\nGenerate options:\n  --from <lang>            Source language hint (e.g. ru); Whisper auto-detects if omitted\n  --audio <index|lang>     Audio stream to transcribe\n  -o, --output <out.srt>   Output SRT (default <video>.<source-lang>.srt beside the video)\n  --dry-run                Sampled source-language preview: burned-in clips + report.html only\n  --samples <n>            Preview samples (default 4, 1..8)\n  --sample-seconds <s>     Preview clip length (default 30, 10..60)\n  --no-refine              Skip source-glossary + LLM proofreading (raw filtered ASR)\n  --refresh-refine         Rebuild source glossary + proofreading (keeps audio/ASR cache)\n  --work-dir <dir>         Cache/work directory\n\nTranslate options:\n  --to <lang>              Target language (required): en, ru, zh-Hans, cn alias, ...\n  --from <lang>            Optional source-language hint (LLM infers from text if omitted)\n  --track <index|lang>     For MKV input: embedded text subtitle track (auto if exactly one)\n  -o, --output <out.srt>   Output SRT (default <input-stem>.<to>.srt)\n  --context <file>         Optional JSON override for the automatic source context\n  --refresh-context        Regenerate context + brief + translation\n  --work-dir <dir>         Work directory\n\nMux options:\n  --lang <lang>            Language tag for the new subtitle track (required)\n  -o, --output <out.mkv>   Output MKV (default <video>.<lang>.mkv beside the video)\n  --in-place               Atomically replace the video after verification\n  --overwrite              Allow replacing an existing output MKV\n  --default-track          Mark the new subtitle track as default\n  --track-title <title>    Subtitle track title (default \"SubtitleMe <Language>\")\n\nBurn options:\n  <primary.srt>            Primary subtitle burned at the bottom (.srt/.ass/.ssa/.vtt)\n  <secondary.srt>          Secondary subtitle burned above primary (.srt/.ass/.ssa/.vtt)\n  --langs <a>,<b>          Optional language labels (e.g. ru,zh-Hans); used in default output name\n  -o, --output <out.mkv>   Output MKV (default <video>.<a>.<b>.burn.mkv or <video>.burn.mkv)\n  --overwrite              Allow replacing an existing output MKV\n  --primary-size <n>       Primary font size (default 18)\n  --secondary-size <n>     Secondary font size (default 14)\n  --bottom-margin <n>      Primary bottom margin (default 8)\n  --gap <n>                Gap between secondary and primary bands (default 4)\n\nGeneral:\n  --config <file>          Config TOML (default ./subtitleme.toml if present)\n  --llm-url <url>          OpenAI-compatible base URL\n  --llm-model <model>      LLM model name\n  --verbose                More progress details\n\nWrappers:\n  subtitleme generate film.mkv --from ru\n  subtitleme translate film.ru.srt --to en\n  subtitleme mux film.mkv film.ru.en.srt --lang en\n"
 }
 
 pub fn parse_args(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs } fails { AppError } {
@@ -141,8 +154,8 @@ pub fn parse_args(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs } fa
         cfg.command = "version".clone()
         return cfg
     }
-    if first != "generate" && first != "translate" && first != "mux" && first != "doctor" {
-        fail error("unknown command '$first'. Use one of: generate, translate, mux, doctor (see --help).")
+    if first != "generate" && first != "translate" && first != "mux" && first != "burn" && first != "doctor" {
+        fail error("unknown command '$first'. Use one of: generate, translate, mux, burn, doctor (see --help).")
     }
     cfg.command = first.clone()
 
@@ -237,6 +250,22 @@ priv fn validate_command(mut cfg: Config, positional: Vec<str>) fails { AppError
             if cfg.from.is_some() || cfg.to.len() > 0 { fail error("mux does not take --from/--to") }
             if cfg.dry_run || cfg.no_refine || cfg.refresh_refine || cfg.context_file.is_some() || cfg.refresh_context || cfg.track.is_some() { fail error("mux only copies/verifies subtitles; generate/translate options are not valid here") }
         },
+        "burn" => {
+            if positional.len() != 3 { fail error("burn expects <video.mkv> <primary.srt> <secondary.srt>") }
+            cfg.input = positional[0].clone()
+            cfg.input2 = positional[1].clone()
+            cfg.input3 = positional[2].clone()
+            if cfg.language.len() > 0 && cfg.language2.len() == 0 { fail error("burn uses --langs <primary>,<secondary> (e.g. ru,zh-Hans), not a single --lang") }
+            if cfg.language2.len() > 0 && cfg.language.len() == 0 { fail error("burn uses --langs <primary>,<secondary> (e.g. ru,zh-Hans)") }
+            if cfg.in_place { fail error("burn does not support --in-place; choose -o/--output") }
+            if cfg.from.is_some() || cfg.to.len() > 0 { fail error("burn does not take --from/--to") }
+            if cfg.dry_run || cfg.no_refine || cfg.refresh_refine || cfg.context_file.is_some() || cfg.refresh_context || cfg.track.is_some() { fail error("burn only renders subtitles into video; generate/translate options are not valid here") }
+            if cfg.audio.is_some() || cfg.default_track || cfg.track_title.is_some() { fail error("burn only re-encodes video with burned subtitles; audio/track options are not valid here") }
+            if cfg.burn_primary_size == 0 || cfg.burn_primary_size > 96 { fail error("--primary-size must be between 1 and 96") }
+            if cfg.burn_secondary_size == 0 || cfg.burn_secondary_size > 96 { fail error("--secondary-size must be between 1 and 96") }
+            if cfg.burn_bottom_margin > 200 { fail error("--bottom-margin must be at most 200") }
+            if cfg.burn_gap > 200 { fail error("--gap must be at most 200") }
+        },
         _ => fail error("unsupported command '${cfg.command}'"),
     }
 }
@@ -246,7 +275,8 @@ priv fn value_flag(a: str) -> bool {
     a == "--track" || a == "--track-title" || a == "--work-dir" || a == "--context" ||
     a == "--llm-url" || a == "--llm-model" || a == "--llm-key-env" || a == "--config" ||
     a == "--num-speakers" || a == "--threads" || a == "--initial-prompt" || a == "--whisper-model" ||
-    a == "--audio" || a == "--samples" || a == "--sample-seconds"
+    a == "--audio" || a == "--samples" || a == "--sample-seconds" || a == "--langs" ||
+    a == "--primary-size" || a == "--secondary-size" || a == "--bottom-margin" || a == "--gap"
 }
 
 priv fn apply_flag(mut cfg: Config, flag: str, move value: str) fails { AppError } {
@@ -262,6 +292,19 @@ priv fn apply_flag(mut cfg: Config, flag: str, move value: str) fails { AppError
         "--audio" => cfg.audio = .Some(value),
         "--samples" => cfg.samples = parse_u64_req(value, "--samples")?,
         "--sample-seconds" => cfg.sample_seconds = parse_u64_req(value, "--sample-seconds")?,
+        "--langs" => {
+            let parts: Vec<str> = value.split(",")
+            if parts.len() != 2 { fail error("--langs expects two comma-separated languages, e.g. ru,zh-Hans") }
+            let a: str = std.text.trim(parts[0]).clone()
+            let b: str = std.text.trim(parts[1]).clone()
+            if a.len() == 0 || b.len() == 0 { fail error("--langs expects two comma-separated languages, e.g. ru,zh-Hans") }
+            cfg.language = parse_iso_lang(a)
+            cfg.language2 = parse_iso_lang(b)
+        },
+        "--primary-size" => cfg.burn_primary_size = parse_u64_req(value, "--primary-size")?,
+        "--secondary-size" => cfg.burn_secondary_size = parse_u64_req(value, "--secondary-size")?,
+        "--bottom-margin" => cfg.burn_bottom_margin = parse_u64_req(value, "--bottom-margin")?,
+        "--gap" => cfg.burn_gap = parse_u64_req(value, "--gap")?,
         "--llm-url" => cfg.llm_base_url = value,
         "--llm-model" => cfg.llm_model = value,
         "--llm-key-env" => cfg.llm_key_env = value,
@@ -446,6 +489,23 @@ pub fn mux_output_mkv(cfg: Config) -> str {
             let dir: str = parent_dir(cfg.input)
             let stem: str = stem_name(cfg.input)
             if dir == "." { "$stem.${cfg.language}.mkv".clone() } else { "$dir/$stem.${cfg.language}.mkv".clone() }
+        },
+    }
+}
+
+
+pub fn burn_output_mkv(cfg: Config) -> str {
+    match cfg.output {
+        .Some(p) => p.clone(),
+        .None => {
+            let dir: str = parent_dir(cfg.input)
+            let stem: str = stem_name(cfg.input)
+            let rel: str = if cfg.language.len() > 0 && cfg.language2.len() > 0 {
+                "$stem.${cfg.language}.${cfg.language2}.burn.mkv".clone()
+            } else {
+                "$stem.burn.mkv".clone()
+            }
+            if dir == "." { rel } else { "$dir/$rel".clone() }
         },
     }
 }

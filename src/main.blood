@@ -1,6 +1,6 @@
 namespace subtitleme
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host, std.sys.FsSys } {
     let args: Vec<str> = std.os.args()
     let cfg: Config = try {
         parse_args(args)?
@@ -23,6 +23,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         "generate" => return provide { NativeAudio } { dispatch_generate(cfg) },
         "translate" => return dispatch_translate(cfg),
         "mux" => return dispatch_mux(cfg),
+        "burn" => return dispatch_burn(cfg),
         _ => {
             std.sys.Stdio.eprintln("subtitleme: unsupported command")
             return 2
@@ -76,6 +77,16 @@ fn dispatch_translate(cfg: Config) -> u8 needs { std.sys.Host } {
 fn dispatch_mux(cfg: Config) -> u8 needs { std.sys.Host } {
     let result: Result<(), AppError> = try {
         run_mux(cfg.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    report_result(result)
+}
+
+fn dispatch_burn(cfg: Config) -> u8 needs { std.sys.Host, std.sys.FsSys } {
+    let result: Result<(), AppError> = try {
+        run_burn(cfg.clone())?
         .Ok(())
     } catch {
         e => .Err(e),
@@ -138,7 +149,7 @@ pub fn run_doctor(cfg: Config) -> u8 needs { std.sys.Host } {
     }
     std.sys.Stdio.eprintln("  info    llm: ${cfg.llm_base_url} model ${cfg.llm_model}")
     std.sys.Stdio.eprintln("  info    audio provider: ${cfg.audio_provider}")
-    std.sys.Stdio.eprintln("  info    commands: generate (audio -> source SRT), translate (existing SRT -> target SRT), mux (SRT -> MKV)")
+    std.sys.Stdio.eprintln("  info    commands: generate (audio -> source SRT), translate (existing SRT -> target SRT), mux (SRT -> MKV), burn (two SRTs burned into MKV)")
     if cfg.config_file.len() > 0 && path_exists(cfg.config_file.clone()) {
         std.sys.Stdio.eprintln("  info    config: ${cfg.config_file}")
     } else {

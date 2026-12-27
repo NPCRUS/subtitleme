@@ -10,7 +10,7 @@ Instructions for coding agents working in this repository.
 
 ## Architecture (do not regress into a combined pipeline)
 
-Three independent commands with **no automatic routing between them**:
+Four independent commands with **no automatic routing between them**:
 
 - **`generate`** — audio → refined, dialogue-only **original-language SRT**. Owns all audio work: probe/audio selection, VAD, chunked Whisper, audio tagging, best-effort diarization, cue builder, dialogue-only filtering, source glossary, source proofreading. Never translates, never builds a target brief, never muxes.
 - **`translate`** — existing subtitles → **target-language SRT**. No VAD/audio/diarization/ASR; no filtering, SDH stripping, song/sign classification, loop guard, or source proofreading. Parses existing cues as-is and translates every cue. Inputs: `.srt`, `.ass/.ssa/.vtt` (ffmpeg format conversion only), or embedded text track in `.mkv` (`--track <index|lang>`; auto if exactly one text track; image tracks error).
@@ -18,6 +18,7 @@ Three independent commands with **no automatic routing between them**:
   - Existing SDH `[laughs]`/`(sighs)`, lyrics `♪`, signs, speaker labels (`NAME:`), `<i>` tags and dash-led multi-speaker cues must be translated/preserved, not dropped.
   - Dash-led multi-speaker cues: validation requires one dash-led target line per source dash line; `wrap_text` keeps one output line per speaker (may slightly exceed column width, QA flags it). Do not let wrapping merge dash lines or leave a lone dash.
 - **`mux`** — delivery only: `<video> <srt> --lang <lang>` → verified MKV copy. No audio, no LLM.
+- **`burn`** — delivery only: `<video.mkv> <primary.srt> <secondary.srt> [--langs a,b]` → re-encoded MKV with two subtitle languages hardcoded (primary bottom, secondary above with smaller font). No audio/LLM; accepts `.srt/.ass/.ssa/.vtt`; MKV only; explicit files only. Default style: primary 18/MarginV 8, secondary 14/above (secondary MarginV = bottom + 2*primary + gap, default 48), Noto Sans CJK SC when CJK/Cyrillic combo else DejaVu Sans; `libx264 veryfast crf 20`, audio copy, temp+verify+atomic rename; no soft subtitle tracks.
 - **Caches/artifacts are internal per command** and simplified to two key files for generate (`asr.key`, `refine.key`) and one for translate (`cache.key`). Commands share no work dirs; the SRT is the contract between `generate` and `translate`.
 
 ## Key implementation facts / gotchas
@@ -33,7 +34,7 @@ Three independent commands with **no automatic routing between them**:
 - **Context generation**: generated-dialogue prompts for generate's source glossary; `generate_subtitle_context` (subtitle-mode prompts, no diarization assumption) for translate. Both single-call for ≤12k chars, map-reduce section (≤3500 tokens) → synthesis (8192) for longer, with deterministic sectioned-JSON fallback if synthesis truncates/fails. Existing-subtitle context includes characters, glossary, notes; no speaker_map required.
 - **Translation prompts** (`translate-v3`) take cues as JSON `[{id,text}]` (safe for SDH/lyrics/newlines), preserve all cues/annotations, and must not claim the source was filtered. Dash validation lives in `validate_translation_items`; `wrap_text` handles dash-led cues separately.
 - **Diarization quality** remains best-effort; full toy film produced 623 clusters and is collapsed to UNKNOWN. Do not build translation features on reliable speakers. Diarization is not used by `translate`.
-- **Service isolation**: `dispatch_translate` provides only HTTP + LLM (+ Host Fs/Process/Stdio). It must never provide/need `AudioIntel`, `NativeAudio`, or `Arena`; `dispatch_generate` provides NativeAudio/Arena/ClientFetch/Llm/AudioIntel.Native; `mux` provides no LLM. Adding AudioIntel to translate or target translation to generate breaks the separation.
+- **Service isolation**: `dispatch_translate` provides only HTTP + LLM (+ Host Fs/Process/Stdio). It must never provide/need `AudioIntel`, `NativeAudio`, or `Arena`; `dispatch_generate` provides NativeAudio/Arena/ClientFetch/Llm/AudioIntel.Native; `mux` and `burn` provide no LLM (burn also no AudioIntel). Adding AudioIntel to translate or target translation to generate breaks the separation.
 - **Deep Seek/auth config**: `Llm.OpenAiCompat` on Blood `pkg/http`, DeepSeek preset `https://api.deepseek.com`, `deepseek-chat`, key env `DEEPSEEK_API_KEY`. Use lowest-cost chat mode; do not switch to `deepseek-reasoner` unasked.
 
 ## Environment and toolchain (stay inside the repo)
@@ -58,14 +59,15 @@ Three independent commands with **no automatic routing between them**:
 
 ```sh
 blood check
-BLOOD_NO_VERDICT_CACHE=1 blood test     # 35 tests, all native, via BLOOD_CC wrapper
+BLOOD_NO_VERDICT_CACHE=1 blood test     # 47 tests, all native, via BLOOD_CC wrapper
 blood lint                              # 0 findings (blood-lint.json allows noisy style rules)
 blood build subtitleme.main -o ./bin/subtitleme
-scripts/smoke.sh                                  # synthetic full chain, mock LLM
+scripts/smoke.sh                                  # synthetic full chain (generate/translate/mux/burn), mock LLM
 scripts/pipeline-a-tests.sh --mode mock           # real toy clips -> generate, mock LLM (free)
 scripts/pipeline-a-tests.sh --mode live           # real DeepSeek quality regression vs baseline (~$0.02/run)
 ```
 
+- Burn calibration/test: `scripts/burn-calibration.sh <video> <primary> <secondary> [seconds ...]` renders PNG stills with the same default style; smoke burns a black synthetic clip and checks both text bands + no soft subtitles. Do not encode the full toy film without the user's final style sign-off.
 - Pipeline A regression set lives in `tests/pipeline-a/` (`cases.json`, `baseline.json`, README). Clips are extracted from the toy MKV on demand into `.tmp/pipeline-a/<mode>/<case>/` (not committed). `scripts/pipeline-a-tests.sh` checks required/forbidden phrases, timings, structure and baseline metrics; `--update-baseline` only after inspecting results. Known issues (`known_issue`) report `KNOWN` and are non-fatal until fixed; remove the flag when fixed.
 
 - Tests live in sibling `*_tests.blood` files. Use fake `LlmBackend` layers (`FakeLlm.Stateless`, `FakeRefiner.Good/Bad`) and `MemFs`/Mock server; no live API in unit tests.
