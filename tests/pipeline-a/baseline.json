@@ -7,7 +7,7 @@
       "required_total": 7,
       "forbidden_hits": 0,
       "cues": 17,
-      "wall_ms": 12920
+      "wall_ms": 11559
     },
     {
       "id": "chaotic-overlap-0130",
@@ -15,7 +15,7 @@
       "required_total": 12,
       "forbidden_hits": 0,
       "cues": 27,
-      "wall_ms": 26779
+      "wall_ms": 21941
     }
   ]
 }

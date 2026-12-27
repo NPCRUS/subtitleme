@@ -89,7 +89,7 @@ int32_t sm_transcribe(const char *wav_path,
 }
 ```
 
-Token timings come from whisper token timestamps (`t0*10`, `t1*10` → ms); `seg` is the owning Whisper segment index. Whisper subword tokens are grouped into words/cues in Blood, and segment boundaries are used as cue/turn boundaries. `sm_transcribe` currently returns ASR only; `sm_analyze` is called separately for VAD/diarization/tags.
+Token timings come from whisper token timestamps (`t0*10`, `t1*10` → ms); `seg` is the owning Whisper segment index. Whisper subword tokens are grouped into words/cues in Blood, and segment boundaries are used as cue/turn boundaries. `sm_transcribe` currently returns ASR only; `sm_analyze` is called separately for VAD/diarization/tags. `sm_transcribe` caches one `whisper_context` per process (keyed by model path + `use_gpu`, freed via `atexit`) across ASR windows/dense-split sub-windows; `wparams.no_context = true` clears prior prompt state at the start of each call so windows remain independent (`no_context=false` with reused context changes transcripts).
 
 ## Linking (important)
 

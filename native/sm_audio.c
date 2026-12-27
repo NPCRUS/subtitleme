@@ -424,6 +424,46 @@ static void quiet_log(enum ggml_log_level level, const char *text, void *user_da
     (void)user_data;
 }
 
+/* One Whisper context per process, reused across ASR windows/model calls. */
+static struct whisper_context *g_whisper_ctx = NULL;
+static char *g_whisper_model = NULL;
+static int g_whisper_use_gpu = -1;
+static int g_whisper_atexit = 0;
+
+static void whisper_ctx_cleanup(void) {
+    if (g_whisper_ctx) {
+        whisper_free(g_whisper_ctx);
+        g_whisper_ctx = NULL;
+    }
+    free(g_whisper_model);
+    g_whisper_model = NULL;
+    g_whisper_use_gpu = -1;
+}
+
+static int whisper_ctx_ensure(const char *whisper_model, int use_gpu) {
+    if (g_whisper_ctx && g_whisper_model && g_whisper_use_gpu == use_gpu &&
+        strcmp(g_whisper_model, whisper_model) == 0) {
+        return 0;
+    }
+    whisper_ctx_cleanup();
+    struct whisper_context_params cparams = whisper_context_default_params();
+    cparams.use_gpu = use_gpu != 0;
+    cparams.flash_attn = false;
+    g_whisper_ctx = whisper_init_from_file_with_params(whisper_model, cparams);
+    if (!g_whisper_ctx) return 1;
+    g_whisper_model = strdup(whisper_model);
+    if (!g_whisper_model) {
+        whisper_ctx_cleanup();
+        return 1;
+    }
+    g_whisper_use_gpu = use_gpu;
+    if (!g_whisper_atexit) {
+        atexit(whisper_ctx_cleanup);
+        g_whisper_atexit = 1;
+    }
+    return 0;
+}
+
 int32_t sm_transcribe(const char *wav_path, const char *whisper_model,
                       const char *language, int32_t n_threads, int32_t use_gpu,
                       const char *initial_prompt, const char *out_path) {
@@ -436,22 +476,18 @@ int32_t sm_transcribe(const char *wav_path, const char *whisper_model,
         return rc;
     }
     whisper_log_set(quiet_log, NULL);
-    struct whisper_context_params cparams = whisper_context_default_params();
-    cparams.use_gpu = use_gpu != 0;
-    cparams.flash_attn = false;
-    struct whisper_context *ctx =
-        whisper_init_from_file_with_params(whisper_model, cparams);
-    if (!ctx) {
+    if (whisper_ctx_ensure(whisper_model, use_gpu != 0) != 0) {
         SherpaOnnxFreeWave(wave);
         int rc = write_fail(out_path, "cannot load whisper model");
         sb_free(&err);
         return rc;
     }
+    struct whisper_context *ctx = g_whisper_ctx;
     struct whisper_full_params wparams =
         whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     wparams.n_threads = n_threads > 0 ? n_threads : 8;
     wparams.translate = false;
-    wparams.no_context = false;
+    wparams.no_context = true;
     wparams.no_timestamps = false;
     wparams.token_timestamps = true;
     wparams.single_segment = false;
@@ -478,7 +514,6 @@ int32_t sm_transcribe(const char *wav_path, const char *whisper_model,
 
     int wrc = whisper_full(ctx, wparams, wave->samples, wave->num_samples);
     if (wrc != 0) {
-        whisper_free(ctx);
         SherpaOnnxFreeWave(wave);
         int rc = write_fail(out_path, "whisper transcription failed");
         sb_free(&err);
@@ -538,7 +573,6 @@ int32_t sm_transcribe(const char *wav_path, const char *whisper_model,
     }
     sb_puts(&out, "]}");
 
-    whisper_free(ctx);
     SherpaOnnxFreeWave(wave);
     int rc = out.oom ? 4 : write_doc(out_path, &out);
     if (rc && rc != 4) rc = 3;
