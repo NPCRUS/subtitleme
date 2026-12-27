@@ -1,0 +1,5 @@
+namespace subtitleme.golden_eval
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.FsSys } {
+    subtitleme.run_golden_eval_cli(std.os.args())
+}

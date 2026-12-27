@@ -121,6 +121,7 @@ say "Blood package dependencies + binary"
 if [ -f package.lock ]; then blood pkg lock --frozen >/dev/null 2>&1 || blood pkg lock >/dev/null; else blood pkg lock >/dev/null; fi
 blood build subtitleme.main -o ./bin/subtitleme
 blood build subtitleme.audio_eval.main -o ./bin/audio-eval
+blood build subtitleme.golden_eval.main -o ./bin/golden-eval
 
 say "doctor"
 if [ -z "${DEEPSEEK_API_KEY:-}" ] && [ ! -f .env ]; then

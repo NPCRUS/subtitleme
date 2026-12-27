@@ -1,0 +1,425 @@
+namespace subtitleme
+
+// ============================================================================
+// Golden benchmark scorer: golden dialogue-reference JSON vs candidate SRT.
+// Standalone tool (not part of `blood test`): reports a pass percentage and
+// detailed missing/wrong/extra cues for evaluating final generated subtitles.
+// ============================================================================
+
+@derive(std.Json)
+struct GoldenCue {
+    id: u64,
+    start_ms: u64,
+    end_ms: u64,
+    text: str,
+}
+
+@derive(std.Json)
+struct GoldenDoc {
+    version: u64,
+    source: str,
+    language: str,
+    threshold_pm: u64,
+    cues: Vec<GoldenCue>,
+}
+
+struct GnArgs {
+    golden: str,
+    candidate: str,
+    report: str,
+}
+
+struct GnGoldTok {
+    stem: str,
+    word: str,
+    time_ms: u64,
+    cue: u64,
+}
+
+struct GnCandTok {
+    stem: str,
+    word: str,
+    time_ms: u64,
+    cue: u64,
+}
+
+const GN_TIME_TOL_MS: u64 = 2500
+
+fn parse_gn_args(args: Vec<str>) -> Result<GnArgs, str> {
+    let golden: str = "".clone()
+    let candidate: str = "".clone()
+    let report: str = "".clone()
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--report" {
+            if i + 1 >= args.len() { return .Err("missing value for --report".clone()) }
+            report = args[i + 1].clone()
+            i += 2
+        } else if a == "--help" || a == "-h" {
+            return .Err("usage: golden-eval <golden.json> <candidate.srt> [--report <path>]".clone())
+        } else if a.starts_with("-") {
+            return .Err("unknown option: $a".clone())
+        } else if golden.len() == 0 {
+            golden = a
+            i += 1
+        } else if candidate.len() == 0 {
+            candidate = a
+            i += 1
+        } else {
+            return .Err("unexpected argument: $a".clone())
+        }
+    }
+    if golden.len() == 0 || candidate.len() == 0 {
+        return .Err("usage: golden-eval <golden.json> <candidate.srt> [--report <path>]".clone())
+    }
+    .Ok(GnArgs { golden, candidate, report })
+}
+
+fn gn_is_word(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 0x430 && c <= 0x44F)
+}
+
+/// Lowercase + ё→е tokenization; punctuation splits words, as in Pipeline A.
+fn gn_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur: str = std.text.with_capacity(32)
+    for c0 in raw.chars() {
+        let c: u32 = if c0 >= 0x410 && c0 <= 0x42F { c0 + 32 }
+            else if c0 == 0x401 || c0 == 0x451 { 0x435 }
+            else if c0 >= 65 && c0 <= 90 { c0 + 32 }
+            else { c0 }
+        if gn_is_word(c) {
+            std.text.push_scalar(mut cur, c)
+        } else if cur.len() > 0 {
+            out.push(cur.clone())
+            cur.clear()
+        }
+    }
+    if cur.len() > 0 { out.push(cur.clone()) }
+    out
+}
+
+/// First four characters of a normalized word; tolerates Russian inflections.
+fn gn_stem(tok: str) -> str {
+    let out: str = std.text.with_capacity(tok.len())
+    let n: u64 = 0
+    for c in tok.chars() {
+        if n >= 4u64 { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}
+
+fn gn_tok_time(st: u64, en: u64, i: u64, n: u64) -> u64 {
+    if en <= st || n == 0u64 { return st }
+    let dur: u64 = en - st
+    let off: u64 = (dur * i) / n + dur / (n * 2u64)
+    if st + off > en { en } else { st + off }
+}
+
+fn gn_build_gold(doc: GoldenDoc) -> Vec<GnGoldTok> {
+    let out: Vec<GnGoldTok> = Vec.new()
+    for ci in 0..doc.cues.len() {
+        let c: GoldenCue = doc.cues[ci].clone()
+        let toks: Vec<str> = gn_tokens(c.text.clone())
+        let n: u64 = toks.len()
+        for i in 0..n {
+            let w: str = toks[i].clone()
+            out.push(GnGoldTok {
+                stem: gn_stem(w.clone()),
+                word: w,
+                time_ms: gn_tok_time(c.start_ms, c.end_ms, i, n),
+                cue: ci,
+            })
+        }
+    }
+    out
+}
+
+fn gn_build_cand(cues: Vec<Cue>) -> Vec<GnCandTok> {
+    let out: Vec<GnCandTok> = Vec.new()
+    for ci in 0..cues.len() {
+        let c: Cue = cues[ci].clone()
+        let toks: Vec<str> = gn_tokens(c.source.clone())
+        let n: u64 = toks.len()
+        for i in 0..n {
+            let w: str = toks[i].clone()
+            out.push(GnCandTok {
+                stem: gn_stem(w.clone()),
+                word: w,
+                time_ms: gn_tok_time(c.start_ms, c.end_ms, i, n),
+                cue: ci,
+            })
+        }
+    }
+    out
+}
+
+/// One-line display text: newlines become " / ", whitespace collapsed.
+fn gn_oneline(raw: str) -> str {
+    let replaced: str = replace_all(raw.clone(), "\n", " / ")
+    collapse_spaces(replaced)
+}
+
+fn gn_clip(s: str, max_chars: u64) -> str {
+    let total: u64 = 0
+    for _c in s.chars() { total += 1 }
+    if total <= max_chars { return s.clone() }
+    let out: str = std.text.with_capacity(s.len())
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= max_chars { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out.push("...")
+    out
+}
+
+fn gn_pct(pm: u64) -> str {
+    "${pm / 10u64}.${pm % 10u64}%".clone()
+}
+
+fn gn_overlap_cues(cues: Vec<Cue>, st: u64, en: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let pad: u64 = 600u64
+    let win_lo: u64 = if st > pad { st - pad } else { 0u64 }
+    let win_hi: u64 = en + pad
+    for ci in 0..cues.len() {
+        let c: Cue = cues[ci].clone()
+        if c.end_ms >= win_lo && c.start_ms <= win_hi {
+            out.push(ci)
+        }
+    }
+    out
+}
+
+fn gn_got_text(cues: Vec<Cue>, st: u64, en: u64) -> str {
+    let inds: Vec<u64> = gn_overlap_cues(cues.clone(), st, en)
+    let got: str = std.text.with_capacity(160)
+    for i in 0..inds.len() {
+        if i > 0 { got.push(" / ") }
+        let c: Cue = cues[inds[i]].clone()
+        got.push(gn_oneline(c.source.clone()))
+    }
+    gn_clip(got, 180u64)
+}
+
+fn gn_write_report(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return false }
+    let parent: str = parent_dir(path.clone())
+    let dir_ok: bool = try { ensure_dir(parent)?; true } catch { _ => false }
+    if !dir_ok { return false }
+    try { write_text_atomic(path.clone(), text)?; true } catch { _ => false }
+}
+
+pub fn run_golden_eval_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.FsSys } {
+    let parsed: Result<GnArgs, str> = parse_gn_args(args)
+    let a: GnArgs = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("golden-eval: $msg")
+            return 2
+        },
+    }
+
+    let golden_text: str = match read_text_opt(a.golden.clone()) {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("golden-eval: cannot read golden JSON: ${a.golden}")
+            return 2
+        },
+    }
+    let golden_dec: Result<GoldenDoc, std.json.Bad> = try { .Ok(std.json.decode<GoldenDoc>(golden_text)?) } catch { e => .Err(e) }
+    let doc: GoldenDoc = match golden_dec {
+        .Ok(d) => d,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("golden-eval: invalid golden JSON: ${a.golden}")
+            return 2
+        },
+    }
+    let cand_text: str = match read_text_opt(a.candidate.clone()) {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("golden-eval: cannot read candidate SRT: ${a.candidate}")
+            return 2
+        },
+    }
+    let cues: Vec<Cue> = parse_srt_asis(cand_text)
+
+    let gtoks: Vec<GnGoldTok> = gn_build_gold(doc.clone())
+    let ctoks: Vec<GnCandTok> = gn_build_cand(cues.clone())
+    let n_gcues: u64 = doc.cues.len()
+    let n_ccues: u64 = cues.len()
+
+    // Token ranges per cue (tokens are stored in cue order).
+    let g_start: Vec<u64> = Vec.new()
+    let g_end: Vec<u64> = Vec.new()
+    let mut_gpos: u64 = 0
+    for ci in 0..n_gcues {
+        g_start.push(mut_gpos)
+        let c: GoldenCue = doc.cues[ci].clone()
+        mut_gpos += gn_tokens(c.text.clone()).len()
+        g_end.push(mut_gpos)
+    }
+    let c_start: Vec<u64> = Vec.new()
+    let c_end: Vec<u64> = Vec.new()
+    let mut_cpos: u64 = 0
+    for ci in 0..n_ccues {
+        c_start.push(mut_cpos)
+        let c: Cue = cues[ci].clone()
+        mut_cpos += gn_tokens(c.source.clone()).len()
+        c_end.push(mut_cpos)
+    }
+
+    let g_matched: Vec<bool> = Vec.filled(gtoks.len(), false)
+    let c_used: Vec<bool> = Vec.filled(ctoks.len(), false)
+    let g_cue_match: Vec<u64> = Vec.filled(n_gcues, 0u64)
+    let c_cue_match: Vec<u64> = Vec.filled(n_ccues, 0u64)
+
+    // Greedy one-to-one time-window matching by normalized stem.
+    let matched_words: u64 = 0
+    let matched_cand_words: u64 = 0
+    let lo: u64 = 0
+    for gi in 0..gtoks.len() {
+        let g: GnGoldTok = gtoks[gi].clone()
+        let win_lo: u64 = if g.time_ms > GN_TIME_TOL_MS { g.time_ms - GN_TIME_TOL_MS } else { 0u64 }
+        let win_hi: u64 = g.time_ms + GN_TIME_TOL_MS
+        while lo < ctoks.len() && ctoks[lo].time_ms < win_lo { lo += 1 }
+        let found: bool = false
+        let best: u64 = 0
+        let best_diff: u64 = 0
+        let j: u64 = lo
+        while j < ctoks.len() && ctoks[j].time_ms <= win_hi {
+            if !c_used[j] && ctoks[j].stem == g.stem {
+                let ct: u64 = ctoks[j].time_ms
+                let diff: u64 = if ct >= g.time_ms { ct - g.time_ms } else { g.time_ms - ct }
+                if !found || diff < best_diff {
+                    found = true
+                    best = j
+                    best_diff = diff
+                }
+            }
+            j += 1
+        }
+        if found {
+            c_used[best] = true
+            g_matched[gi] = true
+            matched_words += 1
+            matched_cand_words += 1
+            let gci: u64 = g.cue
+            g_cue_match[gci] += 1
+            let cci: u64 = ctoks[best].cue
+            c_cue_match[cci] += 1
+        }
+    }
+
+    let n_gwords: u64 = gtoks.len()
+    let n_cwords: u64 = ctoks.len()
+    let pm: u64 = if n_gwords > 0 { matched_words * 1000u64 / n_gwords } else { 0u64 }
+    let green: bool = n_gwords > 0 && matched_words * 1000u64 >= n_gwords * doc.threshold_pm
+    let missing_words: u64 = n_gwords - matched_words
+    let extra_words: u64 = n_cwords - matched_cand_words
+
+    let header: str = std.text.with_capacity(1024)
+    header.push("GOLDEN ${doc.source}\n")
+    header.push("candidate: ${a.candidate}\n")
+    header.push("score: ${gn_pct(pm)} (${matched_words} / ${n_gwords} dialogue words matched; threshold ${gn_pct(doc.threshold_pm)})\n")
+    if green {
+        header.push("status: GREEN\n")
+    } else {
+        header.push("status: RED\n")
+    }
+    header.push("golden cues: ${n_gcues}  golden words: ${n_gwords}\n")
+    header.push("candidate cues: ${n_ccues}  candidate words: ${n_cwords}\n")
+    header.push("missing golden words: ${missing_words}  extra/incorrect candidate words: ${extra_words}\n")
+
+    let mismatch: str = std.text.with_capacity(32768)
+    let mut_missing_cues: u64 = 0
+    let mut_wrong_cues: u64 = 0
+    let mut_partial_cues: u64 = 0
+    for ci in 0..n_gcues {
+        let total: u64 = g_end[ci] - g_start[ci]
+        let cm: u64 = g_cue_match[ci]
+        if total > 0u64 && cm < total {
+            let c: GoldenCue = doc.cues[ci].clone()
+            let missing_buf: str = std.text.with_capacity(96)
+            for ti in g_start[ci]..g_end[ci] {
+                if !g_matched[ti] {
+                    if missing_buf.len() > 0 { missing_buf.push(" ") }
+                    missing_buf.push(gtoks[ti].word.clone())
+                }
+            }
+            let ov: Vec<u64> = gn_overlap_cues(cues.clone(), c.start_ms, c.end_ms)
+            let tag: str = if ov.len() == 0 || cm == 0u64 {
+                if ov.len() == 0 {
+                    mut_missing_cues += 1
+                    "MISSING".clone()
+                } else {
+                    mut_wrong_cues += 1
+                    "WRONG".clone()
+                }
+            } else {
+                mut_partial_cues += 1
+                "PARTIAL".clone()
+            }
+            let got: str = gn_got_text(cues.clone(), c.start_ms, c.end_ms)
+            mismatch.push("$tag ${format_srt_time(c.start_ms)} | expected: \"${gn_clip(gn_oneline(c.text.clone()), 160u64)}\"")
+            if got.len() > 0 {
+                mismatch.push(" | got: \"$got\"")
+            }
+            mismatch.push(" | missing: \"$missing_buf\"\n")
+        }
+    }
+
+    let mut_extra_cues: u64 = 0
+    let extra_head: str = std.text.with_capacity(4096)
+    let extra_all: str = std.text.with_capacity(16384)
+    for ci in 0..n_ccues {
+        if c_cue_match[ci] == 0u64 {
+            mut_extra_cues += 1
+            let c: Cue = cues[ci].clone()
+            let line: str = "EXTRA ${format_srt_time(c.start_ms)} | \"${gn_clip(gn_oneline(c.source.clone()), 160u64)}\"\n"
+            extra_all.push(line.clone())
+            if mut_extra_cues <= 40u64 { extra_head.push(line.clone()) }
+        }
+    }
+
+    let summary_tail: str = std.text.with_capacity(512)
+    summary_tail.push("mismatch cues: missing=${mut_missing_cues} wrong=${mut_wrong_cues} partial=${mut_partial_cues}\n")
+    summary_tail.push("extra candidate cues (0 matched words): ${mut_extra_cues}\n")
+
+    let full: str = std.text.with_capacity(header.len() + mismatch.len() + summary_tail.len() + extra_all.len() + 2048)
+    full.push(header.clone())
+    full.push("\n")
+    full.push(mismatch.clone())
+    full.push("\n")
+    full.push(summary_tail.clone())
+    if extra_all.len() > 0 {
+        full.push("\n--- extra candidate cues ---\n")
+        full.push(extra_all.clone())
+    }
+
+    let console: str = std.text.with_capacity(header.len() + mismatch.len() + summary_tail.len() + extra_head.len() + 1024)
+    console.push(header.clone())
+    console.push("\n")
+    console.push(mismatch.clone())
+    console.push("\n")
+    console.push(summary_tail.clone())
+    if extra_head.len() > 0 {
+        console.push("\n--- extra candidate cues (first 40; full list in report) ---\n")
+        console.push(extra_head.clone())
+    }
+    if a.report.len() > 0 {
+        let wrote: bool = gn_write_report(a.report.clone(), full.clone())
+        if wrote {
+            console.push("\nreport: ${a.report}\n")
+        } else {
+            console.push("\nreport: FAILED to write ${a.report}\n")
+        }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(console)) ?? return 1
+    if green { 0u8 } else { 1u8 }
+}
