@@ -49,6 +49,7 @@ Old combined invocation (`subtitleme film.mkv --to en` guessing audio vs subtitl
 - Dialogue-only filtering: repetition-loop guard, SDH/sign heuristics, audio-tag song candidates, LLM classifier with split-on-truncation and safe fallback; dropped cues are recorded with reasons.
 - **Source glossary pass**: reuses the context generator on filtered dialogue to get names/terms/characters (map-reduce for long films).
 - **Source-language proofreading** (new, default ON): chunked LLM pass using the glossary + neighbouring cues; fixes ASR mishearings/homophones/proper names/punctuation/grammar, keeps meaning/register/voice and dash-led structure, never translates/filters/changes IDs or timings. Validation + repair retry + split + original-text fallback per failed chunk. `--no-refine` skips glossary+proofreading; `--refresh-refine` rebuilds them while keeping audio/ASR cache.
+- **Confidence-aware repair + QA**: Whisper token probabilities are carried onto cues. After normal proofreading, a focused deterministic (temperature 0) single-cue review re-checks strongly low-confidence words in the colloquial slot after «давай/давайте» (where short imperatives are easily misheard, e.g. `беги`/`скинь` → `жги`), using close phonetic matching and a strict one-word-change validator. Unchanged low-confidence words are logged as QA warnings and listed in `--dry-run` report for spot-checking before translation.
 - Output: `<video-stem>.<source-lang>.srt` beside the video (or `-o`); default language from `--from` or Whisper auto-detect.
 - `--dry-run`: VAD-dense sampled windows → source-language filtered + refined cues → burned-in 720p MP4 clips + `report.html` (raw ASR vs refined, dropped lines, QA flags, source glossary). No full SRT, no translation, no MKV.
 
@@ -63,7 +64,7 @@ vad.json                                             # VAD-only scan used by --d
 ```
 
 - `asr.key` covers input, duration, audio stream, language hint, audio models and LLM model/temperature; a mismatch wipes the generate cache and rebuilds.
-- `refine.key` covers language, model, temperature, `--no-refine` and filtered dialogue; a mismatch rebuilds only glossary/refinement/preview, keeping audio/ASR/dialogue.
+- `refine.key` covers prompt version, language, model, temperature, `--no-refine` and filtered dialogue; a mismatch rebuilds only glossary/refinement/preview, keeping audio/ASR/dialogue.
 - No per-stage sidecar hashes; two key files.
 
 ## `translate` — existing subtitles → target SRT

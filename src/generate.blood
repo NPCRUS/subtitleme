@@ -292,7 +292,7 @@ pub fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
 
 /// Removes generate-derived artifacts (audio/ASR/dialogue/glossary/refinement/preview).
 pub fn reset_generate_cache(work: str) needs { std.sys.Fs } {
-    for rel in ["asr.key".clone(), "dialogue.key".clone(), "refine.key".clone(), "vad.key".clone(), "vad.json".clone(), "audio.wav".clone(), "analysis.json".clone(), "transcript.json".clone(), "dialogue.json".clone(), "glossary.json".clone(), "refined.json".clone()] {
+    for rel in ["asr.key".clone(), "refine.key".clone(), "vad.key".clone(), "vad.json".clone(), "audio.wav".clone(), "analysis.json".clone(), "transcript.json".clone(), "dialogue.json".clone(), "glossary.json".clone(), "refined.json".clone()] {
         remove_quiet(join_path(work, rel))
     }
     for sub in ["asr".clone(), "refine".clone(), "preview".clone()] {
@@ -360,11 +360,10 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
     }
 
     let dialogue_path: str = join_path(work.clone(), "dialogue.json")
-    let dialogue_key_path: str = join_path(work.clone(), "dialogue.key")
-    // v2 schema: cues carry low-confidence ASR words. Old dialogue caches are rebuilt from the
-    // cached transcript/analysis (no ASR rerun needed) before refinement.
-    let dialogue_key: str = hash_text("dialogue-v2-lowasr|$detected|${cfg.llm_model}|${cfg.llm_temperature}")
-    let dialogue_valid: bool = path_exists(dialogue_path.clone()) && path_exists(dialogue_key_path.clone()) && std.text.trim(read_text_or(dialogue_key_path.clone(), "")).clone() == dialogue_key
+    // v2 schema: cues carry low-confidence ASR words. Old dialogue caches (without the field)
+    // are rebuilt from the cached transcript/analysis, so ASR does not need to rerun.
+    let dialogue_raw: str = read_text_or(dialogue_path.clone(), "")
+    let dialogue_valid: bool = dialogue_raw.len() > 0 && dialogue_raw.contains("\"low_asr\"")
     let cues: Vec<Cue> = if dialogue_valid {
         load_cues(dialogue_path.clone()) ?? fail AppError { message: "cached dialogue is unreadable; delete $work and retry" }
     } else {
@@ -375,7 +374,6 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
         let pre: Vec<Cue> = prefilter_transcript_cues(raw, analysis.clone())
         let filtered: Vec<Cue> = classify_voice_only(pre, detected.clone(), cfg.clone())?
         save_cues(dialogue_path.clone(), filtered.clone())?
-        write_text_atomic(dialogue_key_path.clone(), dialogue_key)?
         filtered
     }
     let kept_n: u64 = count_kept(cues.clone())

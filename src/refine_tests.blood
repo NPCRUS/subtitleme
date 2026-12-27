@@ -76,13 +76,13 @@ test "refinement chunking keeps order and skips dropped cues" {
     assert chunks[0][1].id == 3
 }
 
-test "refinement prompt includes low-confidence ASR words" {
+test "focused prompt carries the flagged word and probability" {
     let cue: Cue = new_cue(1, 0, 1000, "Ну, ребята, давай, беги!".clone())
-    cue.low_asr.push(LowAsrWord { text: "беги".clone(), prob: 0.234 })
-    let chunk: Vec<Cue> = Vec.new()
-    chunk.push(cue)
-    let prompt = refine_user_prompt(chunk, Vec.new(), Vec.new(), "{}".clone(), "ru".clone())
-    assert prompt.contains("low_confidence")
+    let lw: LowAsrWord = LowAsrWord { text: "беги".clone(), prob: 0.234 }
+    let sys = focused_system_prompt("ru".clone())
+    assert sys.contains("low-confidence")
+    assert sys.contains("давай")
+    let prompt = focused_user_prompt(cue, Vec.new(), Vec.new(), lw, "ru".clone())
     assert prompt.contains("беги")
     assert prompt.contains("0.234")
 }

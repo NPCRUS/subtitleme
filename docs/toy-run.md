@@ -25,6 +25,14 @@ Probed facts: Matroska, 1:40:43, two streams — MPEG-4 video, AC3 5.1 audio, **
 
 Work caches: `.tmp/toy-new/work/` (generate) and `.subtitleme/translate/Gor...ru-en/` (translate; default work dir is beside the input SRT).
 
+### Confidence-aware refinement fix (Dec 27, cached ASR)
+
+After adding Pipeline A regression tests (`tests/pipeline-a/`), the known 59:10 error was fixed and the toy artifacts refreshed using the cached audio/ASR in `.tmp/toy-new/work/` (no ASR rerun):
+
+- **generate** rebuilt `dialogue.json` from the cached transcript with per-word ASR confidence (`low_asr`): classifier rerun kept **1362** cues / dropped **165** (slight LLM variance vs the earlier 1366/161 run; 5 old cues gone, 1 new). Glossary 16,644 B; proofreading 18 chunks / 0 fallbacks; focused low-confidence review 4 cues / 1 changed: cue **877** `00:59:09,146 --> 00:59:13,066` is now **`Ну, ребята, давай, жги!`** (was `беги`). QA: 830 low-confidence words total, 68 changed by refinement, 762 kept unchanged (first 12 listed; all in `generate --dry-run` report). Output `Gor`ko_2013_BDRip_by_Dalemake.ru.srt` has 1362 cues (118 KB).
+- **translate** rebuilt context (15,764 B) + target brief (9,869 B) from the corrected source; 1362 EN cues, 0 missing, 27 long; cue 877 is **`Come on, guys, let's go, light it up!`**; output `Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt`.
+- **mux** rerun (`--lang en --default-track --overwrite` from source, then `--lang ru --in-place`): final `Gor`ko_2013_BDRip_by_Dalemake.en.mkv` verified with mpeg4 video, ac3 audio, `subrip eng` “SubtitleMe English” default=1 and `subrip rus` “SubtitleMe Russian” default=0; duration 6043.172 s; source MKV still 2 streams and untouched. Both embedded tracks round-trip the corrected line; `scripts/pipeline-a-tests.sh --mode live` passes all 4 cases (`zhgi-low-confidence` 4/4 required, 0 forbidden).
+
 The sections below document the earlier combined-pipeline runs (Dec 26) that established the ASR/refinement/fix findings and are kept as the historical record.
 
 ## Earlier combined-pipeline dry run (superseded CLI)

@@ -19,12 +19,15 @@ probe + select audio
   → dialogue-only filter (loop guard + heuristics + LLM classifier; dropped reasons kept)
   → source glossary/context pass (names/terms/characters; map-reduce for long films)
   → source-language proofreading (chunked LLM; fixes ASR errors, names, punctuation, grammar)
-  → QA + <video-stem>.<source-lang>.srt
+  → focused low-confidence review (short colloquial slots after «давай/давайте»)
+  → QA (unresolved low-confidence words) + <video-stem>.<source-lang>.srt
 ```
 
 - `generate` never builds a target brief, never translates, never muxes.
 - Chunked ASR is essential: whole-film Whisper looped on non-speech and lost real dialogue. VAD windows keep context small; tokens from chunked transcripts are not re-filtered against VAD (edge letters were lost otherwise).
 - Source proofreading preserves cue IDs/timings and never translates, filters, merges or splits cues. Invalid/truncated replies are retried/split; a failed single cue keeps its original text (fallback). Chunks are cached by prompt hash.
+- ASR token probabilities are carried onto cues as `low_asr` words (min subword prob < 0.55). After normal proofreading, a focused single-cue review runs at LLM temperature 0 for strongly uncertain lowercase words immediately after «давай/давайте» (a short colloquial imperative/exclamatory slot that plain proofreading tends to rationalize). It deliberately omits the ASR-derived glossary, asks the model to recall common colloquial expressions first, requires close phonetic similarity, and a strict validator accepts only a one-word change with identical word order/count. Its results are cached under `refine/focus/`.
+- Remaining unchanged low-confidence words are reported as QA warnings (first 12 in CLI logs; full list in `--dry-run` report) for human spot-checking before translation.
 - `--no-refine` skips glossary + proofreading. `--refresh-refine` rebuilds glossary/refinement/preview while keeping audio/ASR/dialogue caches.
 - `--dry-run` runs the same acquisition/filter/glossary/proofreading logic on VAD-dense sampled windows and emits source-language burned-in clips + `report.html`. It writes no full SRT and no MKV.
 
@@ -33,13 +36,14 @@ probe + select audio
 ```text
 audio.wav  analysis.json  transcript.json  asr/   # raw ASR stage (asr.key)
 dialogue.json                                     # filtered cues with dropped reasons
-glossary.json  refined.json  refine/              # refinement stage (refine.key)
+glossary.json  refined.json  refine/  refine/focus/ # refinement stage (refine.key)
 preview/                                          # dry-run only (windows.sig, raw/final, clips, report)
 vad.json                                          # dry-run VAD scan
 ```
 
 - `asr.key` = hash(input, duration, audio stream, language hint, audio models, LLM model/temperature). Mismatch resets the generate cache.
-- `refine.key` = hash(detected language, LLM model/temperature, `--no-refine`, dialogue JSON). Mismatch resets only glossary/refined/refine/preview.
+- `refine.key` = hash(refine prompt version, detected language, LLM model/temperature, `--no-refine`, dialogue JSON). Mismatch resets only glossary/refined/refine/preview.
+- `dialogue.json` carries each cue's low-confidence ASR words; an older dialogue cache without `low_asr` is rebuilt from the cached transcript/analysis (classifier rerun, no ASR rerun).
 - Preview resets its own `preview/` when windows/settings change; `vad.json` and `audio.wav` stay.
 
 ## `translate` — existing subtitles → target SRT
@@ -96,7 +100,7 @@ final.json
 | `subtitles.blood` | `parse_srt_asis`, MKV text-track selection/extraction, `run_translate`, translation chunk cache |
 | `generate.blood` | audio/ASR helpers, source glossary+refinement orchestration, `run_generate` |
 | `dryrun.blood` | `generate --dry-run` source preview + report |
-| `refine.blood` | proofreading prompts, parsing/validation, split/fallback, chunk cache |
+| `refine.blood` | proofreading prompts, parsing/validation, split/fallback, focused low-confidence review, chunk caches |
 | `dialogue.blood` | cue building + dialogue-only filtering (generate only) |
 | `context.blood` | generated-dialogue + existing-subtitle context/brief prompts and map-reduce drivers |
 | `translate.blood` | translation prompts, parsing, validation (incl. dash layout) |

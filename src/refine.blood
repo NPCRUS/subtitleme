@@ -1,6 +1,6 @@
 namespace subtitleme
 
-pub const REFINE_PROMPT_VERSION: str = "refine-v2"
+pub const REFINE_PROMPT_VERSION: str = "refine-v1"
 
 @derive(std.Json)
 pub struct RefinedItem {
@@ -14,16 +14,9 @@ pub struct RefinementDoc {
 }
 
 @derive(std.Json)
-struct RefineLow {
-    text: str,
-    prob: f64,
-}
-
-@derive(std.Json)
 struct RefineInput {
     id: u64,
     text: str,
-    low_confidence: Vec<RefineLow>,
 }
 
 pub struct RefineResult {
@@ -44,7 +37,7 @@ pub fn refine_system_prompt(source_lang: str) -> str {
     let p: str = std.text.with_capacity(2048)
     p.push("You are an expert ")
     p.push(lang)
-    p.push(" subtitle proofreader. You receive a source-language glossary JSON, neighbouring cues for context only, and a JSON array of cues to proofread: [{\"id\":<cue id>,\"text\":\"<ASR text>\",\"low_confidence\":[{\"text\":\"<word>\",\"prob\":<0..1>}]}]. The optional `low_confidence` list names words whose speech-recognition token probability was low: treat these as probable mishearings and re-examine them carefully.\n\nReturn ONE JSON object and nothing else: {\"refined\":[{\"id\":<cue id>,\"text\":\"<corrected source text>\"}]}\n\nRules:\n- Fix ONLY clear speech-recognition errors: misheard words, homophones, wrong proper names (use the glossary spelling), punctuation, capitalization, agreement/grammar, and obviously dropped or duplicated particles. If a cue is already correct, return it unchanged.\n- For each word listed in `low_confidence`: re-read the surrounding dialogue and think of sound-alike words and common colloquial set phrases/idioms that fit the speaker and situation. Replace it only if a specific alternative is strongly supported by context and natural spoken usage; do not swap it for an unrelated word just because the original is uncertain. If the original already fits best, keep it. Do not touch words that are not listed unless they are clear ASR errors by the first rule.\n- Use the glossary and neighbouring cues for names, terms and consistency. Restore natural spoken ")
+    p.push(" subtitle proofreader. You receive a source-language glossary JSON, neighbouring cues for context only, and a JSON array of cues to proofread: [{\"id\":<cue id>,\"text\":\"<ASR text>\"}].\n\nReturn ONE JSON object and nothing else: {\"refined\":[{\"id\":<cue id>,\"text\":\"<corrected source text>\"}]}\n\nRules:\n- Fix ONLY clear speech-recognition errors: misheard words, homophones, wrong proper names (use the glossary spelling), punctuation, capitalization, agreement/grammar, and obviously dropped or duplicated particles. If a cue is already correct, return it unchanged.\n- Use the glossary and neighbouring cues for names, terms and consistency. Restore natural spoken ")
     p.push(lang)
     p.push(" while keeping the original meaning, register, politeness, humor, character voice and dash-led dialogue structure.\n- Do NOT translate, summarize, censor, simplify, or add commentary/speaker names. Do NOT merge, split, reorder, omit or add cues. Do not change timings. Return every requested id exactly once.\n- Return `text` on one line unless the source cue has dash-led dialogue lines; in that case keep the same dash-led line structure. Output valid JSON only.\n")
     p
@@ -78,14 +71,10 @@ pub fn refine_user_prompt(chunk: Vec<Cue>, before: Vec<Cue>, after: Vec<Cue>, gl
     }
     let inputs: Vec<RefineInput> = Vec.new()
     for c in chunk {
-        let lows: Vec<RefineLow> = Vec.new()
-        for lw in c.low_asr.clone() {
-            lows.push(RefineLow { text: lw.text.clone(), prob: lw.prob })
-        }
-        inputs.push(RefineInput { id: c.id, text: c.source.clone(), low_confidence: lows })
+        inputs.push(RefineInput { id: c.id, text: c.source.clone() })
     }
     let js: str = std.json.encode<Vec<RefineInput>>(inputs)
-    u.push("\nProofread these cues (JSON array with id, text, optional low_confidence):\n")
+    u.push("\nProofread these cues (JSON array of {id, text}):\n")
     u.push(js)
     u.push("\n")
     u
