@@ -13,8 +13,8 @@
 # Used only by `generate`. AudioIntel implementation: native (whisper.cpp Vulkan + sherpa-onnx FFI).
 provider = "native"
 whisper_model = "models/whisper/ggml-large-v3-q5_0.bin"
-# ASR engine for generate: "whisper" (default, GPU) or "gigaam" (GigaAM v4 CTC E2E RU/EN, fast CPU).
-asr_engine = "whisper"
+# ASR engine for generate: "gigaam" (default: GigaAM v4 CTC E2E RU/EN, fast CPU) or "whisper" (GPU fallback).
+asr_engine = "gigaam"
 gigaam_model = "models/gigaam/gigaam-v4-ctc-e2e/model.int8.onnx"
 gigaam_tokens = "models/gigaam/gigaam-v4-ctc-e2e/tokens.txt"
 vad_model = "models/vad/silero_vad.onnx"

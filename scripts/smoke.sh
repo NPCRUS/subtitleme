@@ -3,6 +3,8 @@
 #   generate (audio -> source SRT) -> translate (existing SRT -> target SRT) -> mux (SRT -> MKV)
 # plus embedded-track translation, generate --dry-run, and cache reuse. Uses a local mock LLM.
 set -euo pipefail
+# Synthetic English flite chain is pinned to whisper for deterministic 3-cue assertions;
+# the default GigaAM engine is benchmarked by the golden suite and full-film runs.
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 for c in ffmpeg ffprobe mkvmerge curl python3; do command -v "$c" >/dev/null || { echo "$c missing" >&2; exit 1; }; done
@@ -52,7 +54,7 @@ SRC_SUM=$(sha256sum "$SMOKE/synth.mkv" | awk '{print $1}')
 EMB_SUM=$(sha256sum "$SMOKE/synth-embedded.mkv" | awk '{print $1}')
 
 echo "== generate: audio -> refined original-language SRT"
-DEEPSEEK_API_KEY=mock ./subtitleme generate "$SMOKE/synth.mkv" --from en --llm-url "$LLM_URL" --work-dir "$SMOKE/work-gen" > "$SMOKE/gen.log" 2>&1 || { cat "$SMOKE/gen.log"; exit 1; }
+DEEPSEEK_API_KEY=mock ./subtitleme generate "$SMOKE/synth.mkv" --from en --asr-engine whisper --llm-url "$LLM_URL" --work-dir "$SMOKE/work-gen" > "$SMOKE/gen.log" 2>&1 || { cat "$SMOKE/gen.log"; exit 1; }
 [ -s "$SMOKE/synth.en.srt" ] || { echo "generate SRT missing"; exit 1; }
 grep -q "source proofreading complete" "$SMOKE/gen.log" || { echo "expected source proofreading stage"; cat "$SMOKE/gen.log"; exit 1; }
 [ -s "$SMOKE/work-gen/glossary.json" ] || { echo "source glossary missing"; exit 1; }
@@ -62,7 +64,7 @@ grep -q "source proofreading complete" "$SMOKE/gen.log" || { echo "expected sour
 ! grep -q "target brief" "$SMOKE/gen.log" || { echo "generate must not translate"; exit 1; }
 
 echo "== generate --no-refine: skips glossary/proofreading"
-DEEPSEEK_API_KEY=mock ./subtitleme generate "$SMOKE/synth.mkv" --from en --no-refine --output "$SMOKE/synth.raw.srt" --llm-url "$LLM_URL" --work-dir "$SMOKE/work-gen-raw" > "$SMOKE/gen-raw.log" 2>&1 || { cat "$SMOKE/gen-raw.log"; exit 1; }
+DEEPSEEK_API_KEY=mock ./subtitleme generate "$SMOKE/synth.mkv" --from en --asr-engine whisper --no-refine --output "$SMOKE/synth.raw.srt" --llm-url "$LLM_URL" --work-dir "$SMOKE/work-gen-raw" > "$SMOKE/gen-raw.log" 2>&1 || { cat "$SMOKE/gen-raw.log"; exit 1; }
 grep -q "source refinement skipped" "$SMOKE/gen-raw.log" || { echo "expected --no-refine skip"; cat "$SMOKE/gen-raw.log"; exit 1; }
 [ ! -e "$SMOKE/work-gen-raw/glossary.json" ] || { echo "--no-refine should not build glossary"; exit 1; }
 [ -s "$SMOKE/synth.raw.srt" ] || { echo "raw generate SRT missing"; exit 1; }
@@ -98,7 +100,7 @@ grep -q '^- No. You had your chance.$' "$SNAP" || { echo "dash-led line not pres
 [ "$EMB_SUM" = "$(sha256sum "$SMOKE/synth-embedded.mkv" | awk '{print $1}')" ] || { echo "translate modified MKV!"; exit 1; }
 
 echo "== generate --dry-run: source-language preview clips + report only"
-DEEPSEEK_API_KEY=mock ./subtitleme generate "$SMOKE/synth-embedded.mkv" --from en --dry-run --samples 1 --sample-seconds 10 --llm-url "$LLM_URL" --work-dir "$SMOKE/work-prev" > "$SMOKE/prev.log" 2>&1 || { cat "$SMOKE/prev.log"; exit 1; }
+DEEPSEEK_API_KEY=mock ./subtitleme generate "$SMOKE/synth-embedded.mkv" --from en --asr-engine whisper --dry-run --samples 1 --sample-seconds 10 --llm-url "$LLM_URL" --work-dir "$SMOKE/work-prev" > "$SMOKE/prev.log" 2>&1 || { cat "$SMOKE/prev.log"; exit 1; }
 [ -s "$SMOKE/work-prev/preview/report.html" ] || { echo "preview report missing"; exit 1; }
 [ -s "$SMOKE/work-prev/preview/sample-01.mp4" ] || { echo "preview clip missing"; exit 1; }
 grep -q "generate preview" "$SMOKE/work-prev/preview/report.html" || { echo "report does not look like generate preview"; exit 1; }

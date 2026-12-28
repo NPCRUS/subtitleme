@@ -124,6 +124,8 @@ pub fn run_doctor(cfg: Config) -> u8 needs { std.sys.Host } {
         }
     }
     let files: Vec<(str, str)> = [
+        ("gigaam model".clone(), cfg.gigaam_model.clone()),
+        ("gigaam tokens".clone(), cfg.gigaam_tokens.clone()),
         ("whisper model".clone(), cfg.whisper_model.clone()),
         ("silero vad".clone(), cfg.vad_model.clone()),
         ("diarization segmentation".clone(), cfg.seg_model.clone()),
@@ -148,7 +150,7 @@ pub fn run_doctor(cfg: Config) -> u8 needs { std.sys.Host } {
         bad += 1
     }
     std.sys.Stdio.eprintln("  info    llm: ${cfg.llm_base_url} model ${cfg.llm_model}")
-    std.sys.Stdio.eprintln("  info    audio provider: ${cfg.audio_provider}")
+    std.sys.Stdio.eprintln("  info    audio provider: ${cfg.audio_provider} (ASR engine: ${cfg.asr_engine})")
     std.sys.Stdio.eprintln("  info    commands: generate (audio -> source SRT), translate (existing SRT -> target SRT), mux (SRT -> MKV), burn (two SRTs burned into MKV)")
     if cfg.config_file.len() > 0 && path_exists(cfg.config_file.clone()) {
         std.sys.Stdio.eprintln("  info    config: ${cfg.config_file}")

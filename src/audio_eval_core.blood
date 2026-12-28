@@ -62,6 +62,7 @@ priv fn run_audio_eval(a: AudioEvalArgs) -> () needs { AudioIntel, std.sys.Fs, s
     ensure_dir(out_parent)?
 
     let cfg: Config = default_config()
+    cfg.asr_engine = "whisper".clone()
     cfg.from = .Some(parse_iso_lang(a.from.clone()))
     if a.initial_prompt.len() > 0 { cfg.initial_prompt = a.initial_prompt.clone() }
     if a.whisper_model.len() > 0 { cfg.whisper_model = a.whisper_model.clone() }
