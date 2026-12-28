@@ -158,8 +158,8 @@ pub fn parse_args(args: Vec<str>) -> Config needs { std.sys.Env, std.sys.Fs } fa
         cfg.command = "version".clone()
         return cfg
     }
-    if first != "generate" && first != "translate" && first != "mux" && first != "burn" && first != "doctor" {
-        fail error("unknown command '$first'. Use one of: generate, translate, mux, burn, doctor (see --help).")
+    if first != "generate" && first != "translate" && first != "mux" && first != "burn" && first != "doctor" && first != "clean" {
+        fail error("unknown command '$first'. Use one of: generate, translate, mux, burn, doctor, clean (see --help).")
     }
     cfg.command = first.clone()
 
@@ -221,6 +221,13 @@ priv fn validate_command(mut cfg: Config, positional: Vec<str>) fails { AppError
     match cfg.command {
         "doctor" => {
             if positional.len() > 0 { fail error("doctor takes no positional arguments") }
+        },
+        "clean" => {
+            if positional.len() > 1 { fail error("clean expects at most one file or directory path") }
+            if positional.len() == 1 { cfg.input = positional[0].clone() }
+            if cfg.output.is_some() || cfg.from.is_some() || cfg.to.len() > 0 || cfg.language.len() > 0 || cfg.language2.len() > 0 || cfg.in_place || cfg.overwrite || cfg.default_track || cfg.track_title.is_some() || cfg.no_refine || cfg.refresh_refine || cfg.context_file.is_some() || cfg.refresh_context || cfg.track.is_some() || cfg.audio.is_some() || cfg.work_dir.is_some() {
+                fail error("clean only accepts [file] and --dry-run")
+            }
         },
         "generate" => {
             if positional.len() != 1 { fail error("generate expects one input video path") }

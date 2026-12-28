@@ -10,7 +10,7 @@ Instructions for coding agents working in this repository.
 
 ## Architecture (do not regress into a combined pipeline)
 
-Four independent commands with **no automatic routing between them**:
+Four independent media commands with **no automatic routing between them**, plus the `clean` maintenance command and `doctor`:
 
 - **`generate`** — audio → refined, dialogue-only **original-language SRT**. Owns all audio work: probe/audio selection, VAD, chunked Whisper, audio tagging, best-effort diarization, cue builder, dialogue-only filtering, source glossary, source proofreading. Never translates, never builds a target brief, never muxes.
 - **`translate`** — existing subtitles → **target-language SRT**. No VAD/audio/diarization/ASR; no filtering, SDH stripping, song/sign classification, loop guard, or source proofreading. Parses existing cues as-is and translates every cue. Inputs: `.srt`, `.ass/.ssa/.vtt` (ffmpeg format conversion only), or embedded text track in `.mkv` (`--track <index|lang>`; auto if exactly one text track; image tracks error).
@@ -20,6 +20,7 @@ Four independent commands with **no automatic routing between them**:
 - **`mux`** — delivery only: `<video> <srt> --lang <lang>` → verified MKV copy. No audio, no LLM.
 - **`burn`** — delivery only: `<video.mkv> <primary.srt> <secondary.srt> [--langs a,b]` → re-encoded MKV with two subtitle languages hardcoded (primary bottom, secondary above with smaller font). No audio/LLM; accepts `.srt/.ass/.ssa/.vtt`; MKV only; explicit files only. Default style: primary 18/MarginV 8, secondary 14/above (one combined ASS; both styles share bottom anchor so libass collision stacking places secondary tightly above the actual rendered primary height; primary events listed first), Noto Sans CJK SC when CJK/Cyrillic combo else DejaVu Sans; `libx264 veryfast crf 20`, audio copy, temp+verify+atomic rename; no soft subtitle tracks.
 - **Caches/artifacts are internal per command** and simplified to two key files for generate (`asr.key`, `refine.key`) and one for translate (`cache.key`). Commands share no work dirs; the SRT is the contract between `generate` and `translate`.
+- **`clean`** (user maintenance): `subtitleme clean [file] [--dry-run]` removes only intermediate artifacts next to the working file/current dir (`<dir>/.subtitleme/generate/<stem>`, `.subtitleme/translate/<stem>-*`, `.subtitleme/burn/<stem>*`, `.subtitleme-preview`, `*.subtitleme.tmp.mkv`); never deletes final outputs/inputs or repo models/vendor/binaries/`.env`. Skill file: `.opencode/skills/subtitleme/SKILL.md`; user setup guide: `docs/setup.md`.
 
 ## Key implementation facts / gotchas
 
@@ -43,7 +44,7 @@ Four independent commands with **no automatic routing between them**:
 
 ## Environment and toolchain (stay inside the repo)
 
-- Blood 0.0.23 at `.toolchain/blood`; never install deliverables to `~/.local/bin`/`~/.local/share`.
+- Blood 0.0.23 at `.toolchain/blood`. Bootstrap/runtime stays inside the checkout; `scripts/install.sh` is the only user-space install and creates symlinks (`~/.local/bin/subtitleme`, `~/.agents/skills/subtitleme`) pointing back to the checkout — it never copies models/vendor/binaries to `~/.local/share`.
 - Blood caches must be outside the checkout:
   - `BLOOD_DB=/tmp/opencode/subtitleme-blood-db`
   - `BLOOD_PKG_CACHE=/tmp/opencode/subtitleme-pkg-cache`

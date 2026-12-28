@@ -347,6 +347,7 @@ pub fn run_generate_preview(cfg: Config) -> () needs { AudioIntel, LlmBackend, s
         remove_quiet(safe_srt)
         if !r.ok { fail AppError { message: "sample clip rendering failed: ${std.text.trim(r.stderr)}" } }
     }
+    remove_dir_quiet(preview_tmp.clone())
     let unresolved_n: u64 = unresolved_low_confidence(st.refined_cues.clone()).len()
     let low_n: u64 = low_confidence_total(st.refined_cues.clone())
     if low_n > 0 { log(cfg.clone(), "qa: low-confidence ASR words: $low_n total, ${low_n - unresolved_n} changed, $unresolved_n unchanged (see report QA section)") }

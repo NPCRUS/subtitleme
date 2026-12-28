@@ -8,12 +8,13 @@ Personal CLI tools written in **Blood** for subtitles, split into **independent 
 | `translate` | existing subtitles (`.srt`, `.ass/.ssa/.vtt`, or embedded text track in `.mkv`) | **translated `.srt`** | Translates every existing cue as-is. No audio analysis, no filtering, no SDH stripping, no proofreading. Builds source context + target brief purely from subtitle text to translate as well as possible. No muxing. |
 | `mux` | video + subtitle `.srt` + language | verified MKV copy | Delivery only: adds the SRT as a track, preserves streams/chapters/attachments, verifies, atomic publish. No audio/LLM. |
 | `burn` | video + two subtitle files | re-encoded MKV with burned subtitles | Delivery only: burns primary subtitles at the bottom and secondary subtitles above them (smaller fonts), H.264 video + copied audio, atomic publish. No audio/LLM. |
+| `clean` | working file or current folder | removes intermediate caches/staging only | Maintenance: deletes `.subtitleme` work caches/temp staging beside the working file; keeps inputs/final outputs and everything inside the repo. |
 
 The generated `.srt` is an ordinary subtitle file: feed it to `translate`, edit it first, or use it elsewhere. If subtitles already exist (sidecar or embedded), skip `generate` entirely.
 
 ## Quick start
 
-Everything is assembled inside this repository. `./subtitleme` is a launcher that sets the local library path and loads `./.env` (gitignored, mode 0600) when `DEEPSEEK_API_KEY` is not already exported.
+Fresh clone setup (host packages, bootstrap, API key, global `subtitleme` command, clean/artifacts) is in **[docs/setup.md](docs/setup.md)**. Everything is assembled inside this repository. `./subtitleme` is a launcher that sets the local library path and loads `./.env` (gitignored, mode 0600) when `DEEPSEEK_API_KEY` is not already exported.
 
 ```sh
 # Step A: audio -> refined original-language SRT (dialogue only)

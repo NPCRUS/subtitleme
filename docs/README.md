@@ -1,5 +1,6 @@
 # Documentation index
 
+- [setup.md](setup.md) — fresh-clone preparation, bootstrap, API key, user-space `subtitleme` install, artifacts/clean, usage.
 - [architecture.md](architecture.md) — three independent commands (`generate`, `translate`, `mux`), pipeline stages, services, simplified caches.
 - [providers.md](providers.md) — `AudioIntel`, `LlmBackend`, prompt/validation behavior, actual config.
 - [audio-native.md](audio-native.md) — native audio stack (whisper.cpp + sherpa-onnx), C shim API, models, linking notes.

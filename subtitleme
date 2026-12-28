@@ -2,7 +2,12 @@
 # Launcher for the SubtitleMe binary assembled in this repository.
 # Keeps all runtime libraries and models local to the checkout.
 set -eu
-DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SELF="$0"
+if command -v readlink >/dev/null 2>&1; then
+  RESOLVED=$(readlink -f "$SELF" 2>/dev/null || true)
+  if [ -n "$RESOLVED" ]; then SELF="$RESOLVED"; fi
+fi
+DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
 export SUBTITLEME_HOME="$DIR"
 if [ -z "${DEEPSEEK_API_KEY:-}" ] && [ -f "$DIR/.env" ]; then
   set -a

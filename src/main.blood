@@ -24,6 +24,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.FsSys } {
         "translate" => return dispatch_translate(cfg),
         "mux" => return dispatch_mux(cfg),
         "burn" => return dispatch_burn(cfg),
+        "clean" => return dispatch_clean(cfg),
         _ => {
             std.sys.Stdio.eprintln("subtitleme: unsupported command")
             return 2
@@ -77,6 +78,16 @@ fn dispatch_translate(cfg: Config) -> u8 needs { std.sys.Host } {
 fn dispatch_mux(cfg: Config) -> u8 needs { std.sys.Host } {
     let result: Result<(), AppError> = try {
         run_mux(cfg.clone())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    report_result(result)
+}
+
+fn dispatch_clean(cfg: Config) -> u8 needs { std.sys.Host, std.sys.FsSys } {
+    let result: Result<(), AppError> = try {
+        run_clean(cfg.clone())?
         .Ok(())
     } catch {
         e => .Err(e),
@@ -151,7 +162,7 @@ pub fn run_doctor(cfg: Config) -> u8 needs { std.sys.Host } {
     }
     std.sys.Stdio.eprintln("  info    llm: ${cfg.llm_base_url} model ${cfg.llm_model}")
     std.sys.Stdio.eprintln("  info    audio provider: ${cfg.audio_provider} (ASR engine: ${cfg.asr_engine})")
-    std.sys.Stdio.eprintln("  info    commands: generate (audio -> source SRT), translate (existing SRT -> target SRT), mux (SRT -> MKV), burn (two SRTs burned into MKV)")
+    std.sys.Stdio.eprintln("  info    commands: generate (audio -> source SRT), translate (existing SRT -> target SRT), mux (SRT -> MKV), burn (two SRTs burned into MKV), clean (remove intermediate artifacts)")
     if cfg.config_file.len() > 0 && path_exists(cfg.config_file.clone()) {
         std.sys.Stdio.eprintln("  info    config: ${cfg.config_file}")
     } else {

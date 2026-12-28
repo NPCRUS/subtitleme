@@ -1,0 +1,177 @@
+namespace subtitleme
+
+// ============================================================================
+// clean: remove intermediate .subtitleme work/cache artifacts for a file or
+// the current working directory. Never touches final outputs, inputs, repo
+// models/vendor/binaries/config, or anything outside the target directory.
+// ============================================================================
+
+fn clean_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let entries: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(dir.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match entries {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+}
+
+fn clean_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(path.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn clean_remove_tree(path: str) -> bool needs { std.sys.Fs } {
+    if !path_exists(path.clone()) { return false }
+    let ok: bool = try { std.sys.Fs.remove_tree(path.clone())?; true } catch { _ => false }
+    ok
+}
+
+fn clean_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    if !path_exists(path.clone()) { return false }
+    let ok: bool = try { std.sys.Fs.remove(path.clone())?; true } catch { _ => false }
+    ok
+}
+
+fn clean_prune_empty(path: str, dry_run: bool) needs { std.sys.Fs } {
+    if !path_exists(path.clone()) { return }
+    if dry_run { return }
+    if clean_list(path.clone()).len() == 0 {
+        let _ignored: bool = clean_remove_tree(path.clone())
+    }
+}
+
+fn clean_remove_dir(path: str, dry_run: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    if !path_exists(path.clone()) { return 0u64 }
+    if dry_run {
+        std.sys.Stdio.eprintln("clean: would remove $path")
+        return 1u64
+    }
+    let ok: bool = clean_remove_tree(path.clone())
+    if ok { std.sys.Stdio.eprintln("clean: removed $path") }
+    if ok { 1u64 } else { 0u64 }
+}
+
+fn clean_remove_file_report(path: str, dry_run: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    if !path_exists(path.clone()) { return 0u64 }
+    if dry_run {
+        std.sys.Stdio.eprintln("clean: would remove $path")
+        return 1u64
+    }
+    let ok: bool = clean_remove_file(path.clone())
+    if ok { std.sys.Stdio.eprintln("clean: removed $path") }
+    if ok { 1u64 } else { 0u64 }
+}
+
+fn clean_related(current_stem: str, other_name: str) -> bool {
+    if current_stem.len() == 0 || other_name.len() == 0 { return false }
+    if current_stem == other_name { return true }
+    if other_name.starts_with(current_stem.clone()) {
+        let rest: str = other_name[current_stem.len()..other_name.len()].clone()
+        if rest.starts_with(".") || rest.starts_with("-") || rest.starts_with("_") { return true }
+    }
+    if current_stem.starts_with(other_name.clone()) {
+        let rest: str = current_stem[other_name.len()..current_stem.len()].clone()
+        if rest.starts_with(".") || rest.starts_with("-") || rest.starts_with("_") { return true }
+    }
+    false
+}
+
+fn clean_temp_file(current_stem: str, name: str) -> bool {
+    let suffix: str = ".subtitleme.tmp.mkv".clone()
+    if !name.ends_with(suffix.clone()) { return false }
+    let base: str = name[..name.len() - suffix.len()].clone()
+    clean_related(current_stem.clone(), base)
+}
+
+fn clean_all_in_dir(dir: str, dry_run: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let n: u64 = 0u64
+    n += clean_remove_dir(join_path(dir.clone(), ".subtitleme".clone()), dry_run)
+    n += clean_remove_dir(join_path(dir.clone(), ".subtitleme-preview".clone()), dry_run)
+    for e in clean_list(dir.clone()) {
+        if e.name.ends_with(".subtitleme.tmp.mkv") {
+            n += clean_remove_file_report(join_path(dir.clone(), e.name.clone()), dry_run)
+        }
+    }
+    n
+}
+
+fn clean_file_in_dir(dir: str, stem: str, dry_run: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let n: u64 = 0u64
+    let base: str = join_path(dir.clone(), ".subtitleme".clone())
+
+    let gen_dir: str = join_path(base.clone(), "generate".clone())
+    for e in clean_list(gen_dir.clone()) {
+        if clean_related(stem.clone(), e.name.clone()) {
+            n += clean_remove_dir(join_path(gen_dir.clone(), e.name.clone()), dry_run)
+        }
+    }
+    clean_prune_empty(gen_dir, dry_run)
+
+    let tr_dir: str = join_path(base.clone(), "translate".clone())
+    for e in clean_list(tr_dir.clone()) {
+        if clean_related(stem.clone(), e.name.clone()) {
+            n += clean_remove_dir(join_path(tr_dir.clone(), e.name.clone()), dry_run)
+        }
+    }
+    clean_prune_empty(tr_dir, dry_run)
+
+    let burn_dir: str = join_path(base.clone(), "burn".clone())
+    for e in clean_list(burn_dir.clone()) {
+        if clean_related(stem.clone(), e.name.clone()) {
+            n += clean_remove_dir(join_path(burn_dir.clone(), e.name.clone()), dry_run)
+        }
+    }
+    clean_prune_empty(burn_dir, dry_run)
+    clean_prune_empty(base, dry_run)
+
+    let preview_dir: str = join_path(dir.clone(), ".subtitleme-preview".clone())
+    n += clean_remove_dir(preview_dir, dry_run)
+
+    for e in clean_list(dir.clone()) {
+        if clean_temp_file(stem.clone(), e.name.clone()) {
+            n += clean_remove_file_report(join_path(dir.clone(), e.name.clone()), dry_run)
+        }
+    }
+    n
+}
+
+pub fn run_clean(cfg: Config) -> () needs { std.sys.FsSys, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let cwd: str = try {
+        std.sys.cwd()?
+    } catch {
+        e => fail AppError { message: "cannot determine current working directory: $e" },
+    }
+    let dry_run: bool = cfg.dry_run
+    let target: str = cfg.input.clone()
+    let n: u64 = 0u64
+    if target.len() == 0 {
+        n += clean_all_in_dir(cwd.clone(), dry_run)
+        if n == 0u64 {
+            std.sys.Stdio.eprintln("clean: nothing to clean in $cwd")
+        }
+        return
+    }
+    if clean_is_dir(target.clone()) {
+        n += clean_all_in_dir(target.clone(), dry_run)
+        if n == 0u64 {
+            std.sys.Stdio.eprintln("clean: nothing to clean in $target")
+        }
+        return
+    }
+    let dir: str = parent_dir(target.clone())
+    let stem: str = stem_name(target.clone())
+    n += clean_file_in_dir(dir.clone(), stem.clone(), dry_run)
+    if n == 0u64 {
+        std.sys.Stdio.eprintln("clean: nothing to clean for $target in $dir")
+    }
+}
