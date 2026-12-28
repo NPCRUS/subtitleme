@@ -76,6 +76,9 @@ pub struct TranscribeOptions {
     pub n_threads: u64,
     pub use_gpu: bool,
     pub initial_prompt: str,
+    pub asr_engine: str,
+    pub gigaam_model: str,
+    pub gigaam_tokens: str,
     pub out_path: str,
 }
 

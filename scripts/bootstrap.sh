@@ -116,6 +116,10 @@ if [ ! -f models/tagging/sherpa-onnx-ced-mini-audio-tagging-2024-04-19/model.onn
   fetch "https://github.com/k2-fsa/sherpa-onnx/releases/download/audio-tagging-models/sherpa-onnx-ced-mini-audio-tagging-2024-04-19.tar.bz2" "models/tagging/ced-mini.tar.bz2" "bec8bfa0af2c20ec3a9e7c6dd6c92d0fb6e96d6b25370ebe7a48e7283a60a02c"
   tar -xjf models/tagging/ced-mini.tar.bz2 -C models/tagging
 fi
+mkdir -p models/gigaam/gigaam-v4-ctc-e2e
+GIGAAM_WEIGHTS="https://huggingface.co/ai-babai/gigaam-v4-onnx/resolve/d39e2a200f596315acef7003d246b65a73e9a327/ctc-e2e"
+fetch "$GIGAAM_WEIGHTS/model.int8.onnx" "models/gigaam/gigaam-v4-ctc-e2e/model.int8.onnx" "0f61ec8ca69517cb68e24531c5000053b80ab84cf7071cc294571edfae493462"
+fetch "$GIGAAM_WEIGHTS/tokens.txt" "models/gigaam/gigaam-v4-ctc-e2e/tokens.txt" "c6a37fab667d53c37e66835c90083808daa116c3993c5e93ce518b5a3896de6e"
 
 say "Blood package dependencies + binary"
 if [ -f package.lock ]; then blood pkg lock --frozen >/dev/null 2>&1 || blood pkg lock >/dev/null; else blood pkg lock >/dev/null; fi

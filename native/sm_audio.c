@@ -1,5 +1,6 @@
 #include "sm_audio.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -662,6 +663,268 @@ int32_t sm_transcribe(const char *wav_path, const char *whisper_model,
     int rc = out.oom ? 4 : write_doc(out_path, &out);
     if (rc && rc != 4) rc = 3;
     if (rc) write_fail(out_path, "native transcription ran out of memory");
+    sb_free(&out);
+    sb_free(&err);
+    return rc;
+}
+
+
+/* ---------- GigaAM (sherpa-onnx offline NeMo CTC) ---------- */
+
+typedef struct {
+    int64_t start_ms;
+    int64_t end_ms;
+    char *text;
+} GigaWord;
+
+typedef struct {
+    GigaWord *v;
+    size_t len;
+    size_t cap;
+} GigaWords;
+
+static void giga_words_push(GigaWords *ws, int64_t start_ms, int64_t end_ms, const char *text) {
+    if (ws->len == ws->cap) {
+        size_t cap = ws->cap ? ws->cap * 2 : 64;
+        GigaWord *v = (GigaWord *)realloc(ws->v, cap * sizeof(GigaWord));
+        if (!v) return;
+        ws->v = v;
+        ws->cap = cap;
+    }
+    ws->v[ws->len].start_ms = start_ms;
+    ws->v[ws->len].end_ms = end_ms;
+    ws->v[ws->len].text = strdup(text ? text : "");
+    if (!ws->v[ws->len].text) ws->v[ws->len].text = strdup("");
+    ws->len++;
+}
+
+static void giga_words_free(GigaWords *ws) {
+    for (size_t i = 0; i < ws->len; i++) free(ws->v[i].text);
+    free(ws->v);
+    ws->v = NULL;
+    ws->len = ws->cap = 0;
+}
+
+static const SherpaOnnxOfflineRecognizer *g_giga_rec = NULL;
+static char *g_giga_model = NULL;
+static char *g_giga_tokens = NULL;
+static int g_giga_threads = -1;
+static int g_giga_atexit = 0;
+
+static void giga_cleanup(void) {
+    if (g_giga_rec) {
+        SherpaOnnxDestroyOfflineRecognizer(g_giga_rec);
+        g_giga_rec = NULL;
+    }
+    free(g_giga_model);
+    g_giga_model = NULL;
+    free(g_giga_tokens);
+    g_giga_tokens = NULL;
+    g_giga_threads = -1;
+}
+
+static int giga_rec_ensure(const char *model_path, const char *tokens_path, int n_threads) {
+    if (g_giga_rec && g_giga_model && g_giga_tokens && g_giga_threads == n_threads &&
+        strcmp(g_giga_model, model_path) == 0 && strcmp(g_giga_tokens, tokens_path) == 0) {
+        return 0;
+    }
+    giga_cleanup();
+    SherpaOnnxOfflineRecognizerConfig config;
+    memset(&config, 0, sizeof(config));
+    config.feat_config.sample_rate = SM_SAMPLE_RATE;
+    config.feat_config.feature_dim = 64;
+    config.model_config.nemo_ctc.model = model_path;
+    config.model_config.tokens = tokens_path;
+    config.model_config.num_threads = n_threads > 0 ? n_threads : 4;
+    config.model_config.provider = "cpu";
+    config.model_config.debug = 0;
+    config.decoding_method = "greedy_search";
+    g_giga_rec = SherpaOnnxCreateOfflineRecognizer(&config);
+    if (!g_giga_rec) return 1;
+    g_giga_model = strdup(model_path);
+    g_giga_tokens = strdup(tokens_path);
+    g_giga_threads = n_threads;
+    if (!g_giga_model || !g_giga_tokens) {
+        giga_cleanup();
+        return 1;
+    }
+    if (!g_giga_atexit) {
+        atexit(giga_cleanup);
+        g_giga_atexit = 1;
+    }
+    return 0;
+}
+
+static bool giga_is_space_only(const char *s) {
+    if (!s || !*s) return true;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (!isspace(*p)) return false;
+    }
+    return true;
+}
+
+static bool giga_ends_sentence(const char *s) {
+    size_t n = strlen(s);
+    if (n == 0) return false;
+    unsigned char c = (unsigned char)s[n - 1];
+    if (c == '.' || c == '!' || c == '?' || c == ';') return true;
+    if (n >= 3 && (unsigned char)s[n - 3] == 0xE2 && (unsigned char)s[n - 2] == 0x80 &&
+        (unsigned char)s[n - 1] == 0xA6) return true;
+    return false;
+}
+
+int32_t sm_transcribe_gigaam(const char *wav_path, const char *model_path,
+                             const char *tokens_path, int32_t n_threads,
+                             const char *out_path) {
+    Sb err;
+    sb_init(&err);
+    const SherpaOnnxWave *wave = load_wave(wav_path, &err);
+    if (!wave) {
+        int rc = write_fail(out_path, err.p);
+        sb_free(&err);
+        return rc;
+    }
+    if (giga_rec_ensure(model_path, tokens_path, n_threads) != 0) {
+        SherpaOnnxFreeWave(wave);
+        int rc = write_fail(out_path, "cannot load GigaAM model");
+        sb_free(&err);
+        return rc;
+    }
+    const SherpaOnnxOfflineStream *stream = SherpaOnnxCreateOfflineStream(g_giga_rec);
+    if (!stream) {
+        SherpaOnnxFreeWave(wave);
+        int rc = write_fail(out_path, "cannot create GigaAM stream");
+        sb_free(&err);
+        return rc;
+    }
+    SherpaOnnxAcceptWaveformOffline(stream, wave->sample_rate, wave->samples, wave->num_samples);
+    SherpaOnnxDecodeOfflineStream(g_giga_rec, stream);
+    const SherpaOnnxOfflineRecognizerResult *res = SherpaOnnxGetOfflineStreamResult(stream);
+    if (!res) {
+        SherpaOnnxDestroyOfflineStream(stream);
+        SherpaOnnxFreeWave(wave);
+        int rc = write_fail(out_path, "GigaAM decoding failed");
+        sb_free(&err);
+        return rc;
+    }
+
+    int64_t duration_ms = (int64_t)wave->num_samples * 1000 / SM_SAMPLE_RATE;
+    GigaWords words;
+    memset(&words, 0, sizeof(words));
+    Sb chunk;
+    sb_init(&chunk);
+    int64_t chunk_start = 0;
+    double last_ts = 0.0;
+    int32_t count = res->count;
+    for (int32_t i = 0; i < count; i++) {
+        const char *tok = (res->tokens_arr && res->tokens_arr[i]) ? res->tokens_arr[i] : "";
+        if (!*tok) continue;
+        double ts = (res->timestamps && i < res->count) ? (double)res->timestamps[i]
+                                                        : (count > 0 ? (double)i * ((double)duration_ms / 1000.0) / count : 0.0);
+        if (ts < 0.0) ts = 0.0;
+        if (giga_is_space_only(tok)) {
+            if (chunk.len > 0) {
+                int64_t st = chunk_start;
+                int64_t en = (int64_t)(ts * 1000.0 + 0.5);
+                if (en <= st) en = st + 40;
+                giga_words_push(&words, st, en, chunk.p ? chunk.p : "");
+                chunk.len = 0;
+                if (chunk.p) chunk.p[0] = '\0';
+            }
+        } else {
+            if (chunk.len == 0) chunk_start = (int64_t)(ts * 1000.0 + 0.5);
+            sb_puts(&chunk, tok);
+            last_ts = ts;
+        }
+    }
+    if (chunk.len > 0) {
+        int64_t st = chunk_start;
+        int64_t en = (int64_t)(last_ts * 1000.0 + 0.5) + 80;
+        if (en <= st) en = st + 40;
+        if (en > duration_ms) en = duration_ms;
+        if (en <= st) en = st + 1;
+        giga_words_push(&words, st, en, chunk.p ? chunk.p : "");
+    }
+    sb_free(&chunk);
+
+    size_t nw = words.len;
+    size_t *seg_of = (size_t *)calloc(nw ? nw : 1, sizeof(size_t));
+    size_t *seg_start = (size_t *)calloc(nw ? nw + 1 : 1, sizeof(size_t));
+    size_t *seg_end = (size_t *)calloc(nw ? nw + 1 : 1, sizeof(size_t));
+    size_t nseg = 0;
+    size_t cur_start = 0;
+    size_t cur_seg = 0;
+    for (size_t i = 0; i < nw; i++) {
+        bool split = false;
+        if (i > cur_start) {
+            const GigaWord *prev = &words.v[i - 1];
+            const GigaWord *cur = &words.v[i];
+            if (giga_ends_sentence(prev->text)) split = true;
+            else if (cur->start_ms - prev->end_ms > 900) split = true;
+            else if (cur->end_ms - words.v[cur_start].start_ms > 8000) split = true;
+        }
+        if (split) {
+            seg_start[nseg] = cur_start;
+            seg_end[nseg] = i;
+            nseg++;
+            cur_start = i;
+            cur_seg = nseg;
+        }
+        seg_of[i] = cur_seg;
+    }
+    if (nw > 0) {
+        seg_start[nseg] = cur_start;
+        seg_end[nseg] = nw;
+        nseg++;
+    }
+
+    Sb out;
+    sb_init(&out);
+    sb_puts(&out, "{\"ok\":true,\"language\":\"ru\",\"duration_ms\":");
+    sb_fmt(&out, "%lld", (long long)duration_ms);
+    sb_puts(&out, ",\"segments\":[");
+    for (size_t s = 0; s < nseg; s++) {
+        if (s) sb_putn(&out, ",", 1);
+        int64_t ss = words.v[seg_start[s]].start_ms;
+        int64_t se = words.v[seg_end[s] - 1].end_ms;
+        Sb text;
+        sb_init(&text);
+        for (size_t i = seg_start[s]; i < seg_end[s]; i++) {
+            if (i > seg_start[s]) sb_putn(&text, " ", 1);
+            sb_puts(&text, words.v[i].text);
+        }
+        sb_fmt(&out, "{\"start_ms\":%lld,\"end_ms\":%lld,\"text\":",
+               (long long)ss, (long long)se);
+        sb_json_str(&out, text.p ? text.p : "");
+        sb_puts(&out, ",\"no_speech_prob\":0.0}");
+        sb_free(&text);
+    }
+    sb_puts(&out, "],\"tokens\":[");
+    for (size_t i = 0; i < nw; i++) {
+        if (i) sb_putn(&out, ",", 1);
+        sb_fmt(&out, "{\"start_ms\":%lld,\"end_ms\":%lld,\"p\":1.0,\"seg\":%lld,\"text\":",
+               (long long)words.v[i].start_ms, (long long)words.v[i].end_ms,
+               (long long)seg_of[i]);
+        Sb text;
+        sb_init(&text);
+        sb_putn(&text, " ", 1);
+        sb_puts(&text, words.v[i].text);
+        sb_json_str(&out, text.p ? text.p : "");
+        sb_free(&text);
+        sb_putn(&out, "}", 1);
+    }
+    sb_puts(&out, "]}");
+
+    free(seg_of);
+    free(seg_start);
+    free(seg_end);
+    giga_words_free(&words);
+    SherpaOnnxDestroyOfflineRecognizerResult(res);
+    SherpaOnnxDestroyOfflineStream(stream);
+    SherpaOnnxFreeWave(wave);
+    int rc = out.oom ? 4 : write_doc(out_path, &out);
+    if (rc && rc != 4) rc = 3;
+    if (rc) write_fail(out_path, "native GigaAM transcription ran out of memory");
     sb_free(&out);
     sb_free(&err);
     return rc;

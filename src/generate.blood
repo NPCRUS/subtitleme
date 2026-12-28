@@ -112,6 +112,9 @@ pub fn transcribe_audio(wav: str, cfg: Config, language: str, out_path: str) -> 
         n_threads: cfg.whisper_threads,
         use_gpu: cfg.use_gpu,
         initial_prompt: cfg.initial_prompt.clone(),
+        asr_engine: cfg.asr_engine.clone(),
+        gigaam_model: cfg.gigaam_model.clone(),
+        gigaam_tokens: cfg.gigaam_tokens.clone(),
         out_path: out_path.clone(),
     }
     let out: Transcript = try {
@@ -373,6 +376,42 @@ fn transcribe_range(full_wav: str, start_ms: u64, end_ms: u64, cfg: Config, hint
     }
 }
 
+/// Overlapping coverage windows for a time range (GigaAM gap fallback).
+pub fn build_coverage_range(start_ms: u64, end_ms: u64) -> Vec<SpeechRegion> {
+    let out: Vec<SpeechRegion> = Vec.new()
+    let win_ms: u64 = 30000u64
+    let step_ms: u64 = 28000u64
+    if end_ms <= start_ms + 300u64 { return out }
+    let start: u64 = start_ms
+    while start < end_ms {
+        let end0: u64 = start + win_ms
+        let end: u64 = if end0 > end_ms { end_ms } else { end0 }
+        if end > start + 300u64 {
+            out.push(SpeechRegion { start_ms: start, end_ms: end })
+        }
+        if end >= end_ms { break }
+        start += step_ms
+    }
+    out
+}
+
+priv fn append_abs_transcript(mut tokens: Vec<AsrToken>, mut segments: Vec<AsrSegment>, tr: Transcript, base_ms: u64) {
+    let seg_base: u64 = segments.len()
+    for seg in tr.segments {
+        let ns: AsrSegment = seg.clone()
+        ns.start_ms = seg.start_ms + base_ms
+        ns.end_ms = seg.end_ms + base_ms
+        segments.push(ns)
+    }
+    for tok in tr.tokens {
+        let nt: AsrToken = tok.clone()
+        nt.start_ms = tok.start_ms + base_ms
+        nt.end_ms = tok.end_ms + base_ms
+        nt.seg = tok.seg + seg_base
+        tokens.push(nt)
+    }
+}
+
 /// Transcribes a full film in VAD-sized windows, caching each window's transcript. Offsets are
 /// applied while merging so the result has film-relative timestamps.
 pub fn transcribe_chunked(full_wav: str, analysis: AudioAnalysis, cfg: Config, hint: str, asr_dir: str) -> Transcript needs { AudioIntel, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
@@ -382,6 +421,49 @@ pub fn transcribe_chunked(full_wav: str, analysis: AudioAnalysis, cfg: Config, h
         fail AppError { message: "no speech regions were detected in the audio; cannot transcribe" }
     }
     ensure_dir(asr_dir)?
+    if cfg.asr_engine == "gigaam" {
+        log(cfg, "transcribing ${wins.len()} VAD GigaAM windows + gap coverage (~${total_ms / 60000} min film); cached per window...")
+        let g_tokens: Vec<AsrToken> = Vec.new()
+        let g_segments: Vec<AsrSegment> = Vec.new()
+        let cursor: u64 = 0u64
+        let gi: u64 = 0u64
+        for w in wins.clone() {
+            if w.start_ms > cursor + 800u64 {
+                let gwins: Vec<SpeechRegion> = build_coverage_range(cursor, w.start_ms)
+                if gwins.len() > 0 {
+                    let gtrs: Vec<Transcript> = Vec.new()
+                    for gw in gwins.clone() {
+                        gi += 1
+                        let gbase: str = "gap_${gw.start_ms}_${gw.end_ms}".clone()
+                        let gtr: Transcript = transcribe_range(full_wav.clone(), gw.start_ms, gw.end_ms, cfg.clone(), hint.clone(), asr_dir.clone(), gbase)?
+                        gtrs.push(gtr)
+                    }
+                    let gm: Transcript = merge_split_transcripts(gwins, gtrs)
+                    append_abs_transcript(mut g_tokens, mut g_segments, gm, 0u64)
+                }
+            }
+            gi += 1
+            let base: str = "chunk_${gi}_${w.start_ms}_${w.end_ms}".clone()
+            let p_tr: Transcript = transcribe_range(full_wav.clone(), w.start_ms, w.end_ms, cfg.clone(), hint.clone(), asr_dir.clone(), base)?
+            append_abs_transcript(mut g_tokens, mut g_segments, p_tr, w.start_ms)
+            if w.end_ms > cursor { cursor = w.end_ms }
+            if gi % 20u64 == 0u64 { log(cfg, "  transcribed GigaAM window $gi/${wins.len()}") }
+        }
+        if cursor + 800u64 < total_ms {
+            let gwins: Vec<SpeechRegion> = build_coverage_range(cursor, total_ms)
+            if gwins.len() > 0 {
+                let gtrs: Vec<Transcript> = Vec.new()
+                for gw in gwins.clone() {
+                    let gbase: str = "gap_${gw.start_ms}_${gw.end_ms}".clone()
+                    let gtr: Transcript = transcribe_range(full_wav.clone(), gw.start_ms, gw.end_ms, cfg.clone(), hint.clone(), asr_dir.clone(), gbase)?
+                    gtrs.push(gtr)
+                }
+                let gm: Transcript = merge_split_transcripts(gwins, gtrs)
+                append_abs_transcript(mut g_tokens, mut g_segments, gm, 0u64)
+            }
+        }
+        return Transcript { language: "ru".clone(), duration_ms: total_ms, segments: g_segments, tokens: g_tokens }
+    }
     log(cfg, "transcribing ${wins.len()} speech windows (~${total_ms / 60000} min film) in chunks; cached per window...")
     let merged: Vec<AsrToken> = Vec.new()
     let merged_segs: Vec<AsrSegment> = Vec.new()
@@ -478,7 +560,15 @@ pub fn reset_generate_cache(work: str) needs { std.sys.Fs } {
 pub fn preflight_generate(cfg: Config) -> Option<str> needs { std.sys.Fs } {
     if !path_exists(cfg.input.clone()) { return .Some("input file not found: ${cfg.input}") }
     if cfg.llm_key.len() == 0 { return .Some("missing API key: export ${cfg.llm_key_env} (DeepSeek key for the default preset)") }
-    if !path_exists(cfg.whisper_model.clone()) { return .Some("Whisper model not found: ${cfg.whisper_model} (run scripts/bootstrap.sh)") }
+    if cfg.asr_engine != "whisper" && cfg.asr_engine != "gigaam" {
+        return .Some("unknown --asr-engine '${cfg.asr_engine}' (supported: whisper, gigaam)")
+    }
+    if cfg.asr_engine == "gigaam" {
+        if !path_exists(cfg.gigaam_model.clone()) { return .Some("GigaAM model not found: ${cfg.gigaam_model} (run scripts/bootstrap.sh)") }
+        if !path_exists(cfg.gigaam_tokens.clone()) { return .Some("GigaAM tokens not found: ${cfg.gigaam_tokens} (run scripts/bootstrap.sh)") }
+    } else if !path_exists(cfg.whisper_model.clone()) {
+        return .Some("Whisper model not found: ${cfg.whisper_model} (run scripts/bootstrap.sh)")
+    }
     if !path_exists(cfg.vad_model.clone()) { return .Some("VAD model not found: ${cfg.vad_model}") }
     if !path_exists(cfg.seg_model.clone()) { return .Some("diarization segmentation model not found: ${cfg.seg_model}") }
     if !path_exists(cfg.emb_model.clone()) { return .Some("speaker embedding model not found: ${cfg.emb_model}") }
@@ -494,7 +584,8 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
     ensure_dir(work)?
     let hint: str = match cfg.from { .Some(x) => x.clone(), .None => "".clone() }
     let from_key: str = if hint.len() > 0 { hint.clone() } else { "auto".clone() }
-    let asr_key: str = hash_text("generate-asr-v3-vad-fallback030|${cfg.input}|${info.duration_ms}|${audio_stream.index}|${audio_stream.codec}|$from_key|${cfg.whisper_model}|${cfg.vad_model}|${cfg.seg_model}|${cfg.emb_model}|${cfg.tag_model}|${cfg.tag_labels}|${cfg.llm_model}|${cfg.llm_temperature}|${cfg.initial_prompt}")
+    let engine_key: str = if cfg.asr_engine == "gigaam" { "gigaam-hybrid-vad-gap|${cfg.gigaam_model}|${cfg.gigaam_tokens}".clone() } else { cfg.asr_engine.clone() }
+    let asr_key: str = hash_text("generate-asr-v3-vad-fallback030|${cfg.input}|${info.duration_ms}|${audio_stream.index}|${audio_stream.codec}|$from_key|${cfg.whisper_model}|${cfg.vad_model}|${cfg.seg_model}|${cfg.emb_model}|${cfg.tag_model}|${cfg.tag_labels}|${cfg.llm_model}|${cfg.llm_temperature}|${cfg.initial_prompt}|$engine_key")
     let key_path: str = join_path(work, "asr.key")
     if path_exists(key_path.clone()) {
         let old_key: str = std.text.trim(read_text_or(key_path.clone(), "")).clone()
@@ -523,7 +614,8 @@ pub fn run_generate(cfg: Config) -> () needs { AudioIntel, LlmBackend, std.sys.F
     let tr: Transcript = match load_transcript_cache(transcript_path.clone()) {
         .Some(t) => t,
         .None => {
-            log(cfg.clone(), "transcribing speech window-by-window (whisper.cpp, language=${if whisper_hint.len() > 0 { whisper_hint } else { "auto" }} )...")
+            let engine_label: str = if cfg.asr_engine == "gigaam" { "GigaAM v4 CTC (CPU)".clone() } else { "whisper.cpp".clone() }
+            log(cfg.clone(), "transcribing speech window-by-window ($engine_label, language=${if whisper_hint.len() > 0 { whisper_hint } else { "auto" }} )...")
             let t: Transcript = transcribe_chunked(wav.clone(), analysis.clone(), cfg.clone(), whisper_hint.clone(), join_path(work.clone(), "asr"))?
             save_transcript_cache(transcript_path, t.clone())?
             t

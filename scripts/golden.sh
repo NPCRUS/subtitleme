@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Golden benchmark: score final generated dialogue-only SRT against the cleaned HQCLUB dialogue reference.
 # Green (exit 0) at >= 90.0% golden dialogue words matched; red (exit 1) below.
-# Usage: scripts/golden.sh [--srt PATH] [--generate [--media PATH] [--work-dir DIR] [--refresh-refine]]
+# Usage: scripts/golden.sh [--srt PATH] [--generate [--media PATH] [--work-dir DIR] [--refresh-refine] [--asr-engine ENGINE]]
 #        [--golden JSON] [--report PATH]
 set -euo pipefail
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -24,6 +24,7 @@ report=".tmp/golden/report.txt"
 do_generate=0
 refresh_refine=0
 work_dir=""
+asr_engine=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -60,6 +61,11 @@ while [ "$#" -gt 0 ]; do
       refresh_refine=1
       shift
       ;;
+    --asr-engine)
+      [ "$#" -ge 2 ] || { echo "missing value for --asr-engine" >&2; exit 2; }
+      asr_engine="$2"
+      shift 2
+      ;;
     --help|-h)
       sed -n '2,5p' "$0" | sed 's/^# //'
       exit 0
@@ -83,6 +89,7 @@ if [ "$do_generate" -eq 1 ]; then
   args=(generate "$media" --from ru -o "$candidate")
   if [ -n "$work_dir" ]; then args+=(--work-dir "$work_dir"); fi
   if [ "$refresh_refine" -eq 1 ]; then args+=(--refresh-refine); fi
+  if [ -n "$asr_engine" ]; then args+=(--asr-engine "$asr_engine"); fi
   "$ROOT/subtitleme" "${args[@]}"
 fi
 

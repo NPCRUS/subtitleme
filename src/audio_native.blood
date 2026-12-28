@@ -7,6 +7,8 @@ pub extern service NativeAudio {
     fn sm_transcribe(wav: std.ffi.CStr, whisper_model: std.ffi.CStr, language: std.ffi.CStr,
                      n_threads: i32, use_gpu: i32, initial_prompt: std.ffi.CStr,
                      out_path: std.ffi.CStr) -> i32 = "sm_transcribe"
+    fn sm_transcribe_gigaam(wav: std.ffi.CStr, model_path: std.ffi.CStr, tokens_path: std.ffi.CStr,
+                            n_threads: i32, out_path: std.ffi.CStr) -> i32 = "sm_transcribe_gigaam"
     fn sm_analyze(wav: std.ffi.CStr, vad_model: std.ffi.CStr, seg_model: std.ffi.CStr,
                   emb_model: std.ffi.CStr, tag_model: std.ffi.CStr, tag_labels: std.ffi.CStr,
                   num_speakers: i32, n_threads: i32, run_tags: i32,
@@ -21,12 +23,18 @@ fn read_native_doc(out_path: str) -> Option<str> needs { std.sys.Fs } {
 pub layer AudioIntel.Native: AudioIntel needs { NativeAudio, std.mem.Arena, std.sys.Fs } {
     fn transcribe(wav: str, opts: TranscribeOptions) -> Transcript fails { AudioError } {
         let cwav: std.ffi.CStr = try { std.ffi.CStr.from_str(wav)? } catch { _ => fail AudioError { message: "invalid WAV path" } }
-            let cmodel: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.whisper_model)? } catch { _ => fail AudioError { message: "invalid whisper model path" } }
-            let clang: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.language)? } catch { _ => fail AudioError { message: "invalid language code" } }
-            let cprompt: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.initial_prompt)? } catch { _ => fail AudioError { message: "invalid initial prompt" } }
             let cout: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.out_path)? } catch { _ => fail AudioError { message: "invalid output path" } }
-            let gpu: i32 = if opts.use_gpu { 1i32 } else { 0i32 }
-            let rc: i32 = NativeAudio.sm_transcribe(cwav, cmodel, clang, opts.n_threads.to_i32(), gpu, cprompt, cout)
+            let rc: i32 = if opts.asr_engine == "gigaam" {
+                let cmodel: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.gigaam_model)? } catch { _ => fail AudioError { message: "invalid GigaAM model path" } }
+                let ctokens: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.gigaam_tokens)? } catch { _ => fail AudioError { message: "invalid GigaAM tokens path" } }
+                NativeAudio.sm_transcribe_gigaam(cwav, cmodel, ctokens, opts.n_threads.to_i32(), cout)
+            } else {
+                let cmodel: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.whisper_model)? } catch { _ => fail AudioError { message: "invalid whisper model path" } }
+                let clang: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.language)? } catch { _ => fail AudioError { message: "invalid language code" } }
+                let cprompt: std.ffi.CStr = try { std.ffi.CStr.from_str(opts.initial_prompt)? } catch { _ => fail AudioError { message: "invalid initial prompt" } }
+                let gpu: i32 = if opts.use_gpu { 1i32 } else { 0i32 }
+                NativeAudio.sm_transcribe(cwav, cmodel, clang, opts.n_threads.to_i32(), gpu, cprompt, cout)
+            }
             let doc: Option<str> = read_native_doc(opts.out_path)
             match doc {
                 .Some(text) => {

@@ -36,6 +36,12 @@ int32_t sm_transcribe(const char *wav_path,
                       const char *initial_prompt,
                       const char *out_path);
 
+int32_t sm_transcribe_gigaam(const char *wav_path,
+                             const char *model_path,
+                             const char *tokens_path,
+                             int32_t n_threads,
+                             const char *out_path);
+
 #ifdef __cplusplus
 }
 #endif
