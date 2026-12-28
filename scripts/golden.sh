@@ -16,7 +16,7 @@ export BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-/tmp/opencode/subtitleme-pkg-cache}"
 export BLOOD_CC="${BLOOD_CC:-$ROOT/scripts/blood-cc.sh}"
 
 default_srt='Gor`ko_2013_BDRip_by_Dalemake.ru.srt'
-default_media='Gor`ko_2013_BDRip_by_Dalemake.mkv'
+default_media='golden/Gor`ko_2013_BDRip_by_Dalemake.mkv'
 candidate="${GOLDEN_SRT:-$default_srt}"
 media="${GOLDEN_MEDIA:-$default_media}"
 golden="tests/golden/gorko.ru.json"

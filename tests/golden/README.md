@@ -5,7 +5,7 @@ This is a standalone **benchmark**, not a normal `blood test` test. It scores th
 source glossary, proofreading, focused repair) against a cleaned human-made reference
 for the toy film *Gorko. (2013)*.
 
-- **Reference:** `gorko.ru.json` is derived from `Gorko. (2013) BDRip от HQCLUB.srt`.
+- **Reference:** `gorko.ru.json` is derived from `golden/Gorko. (2013) BDRip от HQCLUB.srt` (local, gitignored).
 - **Dialogue-only cleanup:** song lyrics and on-screen text/signs were removed (60 reference cues:
   «Натали»/«Водочку льём», «Уведи меня в ночь»/«Енисей», «Ты меня на рассвете разбудишь»,
   «В старом парке пахнет хвойной тишиной»/«Натали», «Самый-самый-самый человек дорогой»,
@@ -46,7 +46,7 @@ scripts/golden.sh --srt path/to/final.srt
 
 # run full final generate first (all post-processing, needs .env DeepSeek key) then score
 scripts/golden.sh --generate
-scripts/golden.sh --generate --work-dir .tmp/toy-new/work --refresh-refine
+scripts/golden.sh --generate --work-dir .tmp/golden-work --refresh-refine
 
 # save full report elsewhere (default .tmp/golden/report.txt)
 scripts/golden.sh --report .tmp/golden/report.txt
@@ -66,10 +66,7 @@ Console output contains the score/status, every `MISSING` / `WRONG` / `PARTIAL` 
 expected text, nearby candidate text and missing normalized words, plus the first 40 extra cues.
 The report file contains the complete mismatch list and all extra cues.
 
-Baseline after Phase 0 golden cleanup on the existing final SRT: **86.6% RED**
-(5,796 / 6,688 golden words). Fresh full `generate` after Phase 1/2 Whisper (VAD fallback + loop
-guard, 1,589 cues; `.tmp/golden-full/out.ru.srt`): **87.0% RED** (5,825 / 6,688; MISSING cues
-44→22, extra cues 199). GigaAM v4 CTC hybrid is now the default `generate` engine (1,690 cues;
-`.tmp/giga-hybrid/out.ru.srt`): **90.4% GREEN** (6,048 / 6,688; PARTIAL 331, WRONG 42, MISSING 19,
-extra cues 282). `scripts/golden.sh` is intentionally not part of `blood test` or
-`scripts/pipeline-a-tests.sh`.
+Current final `Gor`ko_2013_BDRip_by_Dalemake.ru.srt` (default GigaAM v4 CTC hybrid, 1,690 cues):
+**90.4% GREEN** (6,048 / 6,688; PARTIAL 331, WRONG 42, MISSING 19, extra cues 282). Historical
+Whisper runs were 86.6% / 87.0% RED. `scripts/golden.sh` is intentionally not part of `blood test`
+or `scripts/pipeline-a-tests.sh`.

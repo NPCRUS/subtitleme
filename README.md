@@ -17,11 +17,11 @@ Everything is assembled inside this repository. `./subtitleme` is a launcher tha
 
 ```sh
 # Step A: audio -> refined original-language SRT (dialogue only)
-./subtitleme generate 'Gor`ko_2013_BDRip_by_Dalemake.mkv' --from ru
+./subtitleme generate 'golden/Gor`ko_2013_BDRip_by_Dalemake.mkv' --from ru
 # -> Gor`ko_2013_BDRip_by_Dalemake.ru.srt
 
 # Step A preview: sampled source-language windows -> burned-in clips + report only
-./subtitleme generate 'Gor`ko_2013_BDRip_by_Dalemake.mkv' --from ru --dry-run
+./subtitleme generate 'golden/Gor`ko_2013_BDRip_by_Dalemake.mkv' --from ru --dry-run
 # -> .tmp/.../preview/report.html + sample-*.mp4; no full SRT, no MKV
 
 # Step B: existing subtitles -> translated SRT
@@ -33,11 +33,11 @@ Everything is assembled inside this repository. `./subtitleme` is a launcher tha
 # -> film.zh-Hans.srt
 
 # Delivery: put an SRT into an MKV copy
-./subtitleme mux 'Gor`ko_2013_BDRip_by_Dalemake.mkv' 'Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt' --lang en
+./subtitleme mux 'golden/Gor`ko_2013_BDRip_by_Dalemake.mkv' 'Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt' --lang en
 # -> Gor`ko_2013_BDRip_by_Dalemake.en.mkv (source untouched)
 
 # Delivery: burn two subtitle languages into a re-encoded MKV (primary bottom, secondary above)
-./subtitleme burn 'Gor`ko_2013_BDRip_by_Dalemake.mkv' 'Gor`ko_2013_BDRip_by_Dalemake.ru.srt' 'Gor`ko_2013_BDRip_by_Dalemake.ru.zh-Hans.srt' --langs ru,zh-Hans
+./subtitleme burn 'golden/Gor`ko_2013_BDRip_by_Dalemake.mkv' 'Gor`ko_2013_BDRip_by_Dalemake.ru.srt' 'Gor`ko_2013_BDRip_by_Dalemake.ru.zh-Hans.srt' --langs ru,zh-Hans
 # -> Gor`ko_2013_BDRip_by_Dalemake.ru.zh-Hans.burn.mkv
 
 ./subtitleme doctor
@@ -188,17 +188,16 @@ scripts/golden.sh                              # golden benchmark: final RU SRT 
 
 **Pipeline A audio-core regression tests** (`tests/pipeline-a/`, `scripts/pipeline-a-tests.sh`, `src/pipeline_a_tests.blood`): pre-extracted 16 kHz WAV fixtures (cached in gitignored `tests/pipeline-a/wav/`, generated once from the toy MKV on demand) go through the real Blood audio core via `bin/audio-eval` (VAD/diarization/tags → chunked Whisper + dense split → cue builder/deterministic prefilter) with **no LLM/classifier/glossary/proofreading/translation**. Runs **in parallel by default** (`PIPELINE_A_JOBS`, default min(4, cases)) through `std.sys.run_batch` as part of `blood test` (`-k "pipeline-a"`). `cases.json` defines required/forbidden phrases, timing windows, structural QA and wall budgets; `baseline.json` records metrics so regressions fail. `missing-dialogue-0350` guards 3:50–4:20 and `Таня` truncation; `chaotic-overlap-0130` guards 1:30–2:30 dense splitting/turns. See `tests/pipeline-a/README.md`.
 
-**Golden benchmark** (`tests/golden/`, `scripts/golden.sh`, `src/golden_core.blood` + `src/golden_eval.blood`): standalone (not a `blood test` test) scorer for the **final generated dialogue-only SRT with all post-processing** against `tests/golden/gorko.ru.json` — HQCLUB dialogue reference with songs/lyrics/on-screen text removed, obvious reference typos fixed, canonical colloquial/name-form aliases (1,198 cues / 6,688 dialogue words; shouts/chants kept; credits/blooper speech reported as extra). Primary score = % golden dialogue words matched within ±2.5 s after lowercase/`ё→е`/punctuation normalization, 4-char stem matching (inflection tolerant) and canonical aliases (`че`/`чо`→`что`, `чтоли`→`что ли`, `Рома`/`Ромка`→`Ром`, etc.). **≥90.0% = GREEN (exit 0), below = RED (exit 1)**. Reports every `MISSING`/`WRONG`/`PARTIAL` golden cue with expected/got/missing words and extra candidate cues (full `.tmp/golden/report.txt`, console first 40 extras). Default scores `Gor`ko_2013_BDRip_by_Dalemake.ru.srt`; `--srt PATH` scores any final SRT; `--generate` runs full `generate` first (`--media`, `--work-dir`, `--refresh-refine` optional). Reference-cleanup baseline on the existing final SRT: **86.6% RED** (5,796/6,688); fresh full `generate` after Phase 1/2 Whisper (VAD fallback + loop guard, 1,589 cues): **87.0% RED** (5,825/6,688); GigaAM v4 hybrid full `generate --asr-engine gigaam` (1,690 cues): **90.4% GREEN** (6,048/6,688; MISSING 19, extra cues 282). See `tests/golden/README.md`.
+**Golden benchmark** (`tests/golden/`, `scripts/golden.sh`, `src/golden_core.blood` + `src/golden_eval.blood`): standalone (not a `blood test` test) scorer for the **final generated dialogue-only SRT with all post-processing** against `tests/golden/gorko.ru.json` — HQCLUB dialogue reference with songs/lyrics/on-screen text removed, obvious reference typos fixed, canonical colloquial/name-form aliases (1,198 cues / 6,688 dialogue words; shouts/chants kept; credits/blooper speech reported as extra). Primary score = % golden dialogue words matched within ±2.5 s after lowercase/`ё→е`/punctuation normalization, 4-char stem matching (inflection tolerant) and canonical aliases (`че`/`чо`→`что`, `чтоли`→`что ли`, `Рома`/`Ромка`→`Ром`, etc.). **≥90.0% = GREEN (exit 0), below = RED (exit 1)**. Reports every `MISSING`/`WRONG`/`PARTIAL` golden cue with expected/got/missing words and extra candidate cues (full `.tmp/golden/report.txt`, console first 40 extras). Default scores `Gor`ko_2013_BDRip_by_Dalemake.ru.srt`; `--srt PATH` scores any final SRT; `--generate` runs full `generate` first (`--media`, `--work-dir`, `--refresh-refine` optional). Current final `.ru.srt` (default GigaAM v4 hybrid, 1,690 cues): **90.4% GREEN** (6,048/6,688; MISSING 19, extra cues 282); historical Whisper runs were 86.6% / 87.0% RED. See `tests/golden/README.md`.
 
 `BLOOD_CC=scripts/blood-cc.sh` wraps `clang` and appends `-Wl,-rpath,$ROOT/vendor/audio/shared/lib` on link steps so Blood's test binaries (spawned from `/tmp` without `LD_LIBRARY_PATH`) can load the local shared sherpa/ONNX Runtime libs. The `./subtitleme` launcher sets `LD_LIBRARY_PATH` for normal runs.
 
 ## Toy film
 
-`Gor`ko_2013_BDRip_by_Dalemake.mkv` (repo root): ~100 min, MPEG-4 video + AC3 5.1 audio, no subtitles, originally Russian. The separated commands ran cold on it with real DeepSeek:
+`golden/Gor`ko_2013_BDRip_by_Dalemake.mkv`: ~100 min, MPEG-4 video + AC3 5.1 audio, no subtitles, originally Russian. The golden reference `golden/Gorko. (2013) BDRip от HQCLUB.srt` is kept alongside it locally (both gitignored).
 
-- `generate --from ru`: **`Gor`ko_2013_BDRip_by_Dalemake.ru.srt`** — 1543 refined source cues (dense-window ASR split included), focused `жги` repair, 20 proofreading chunks/0 fallbacks.
-- `translate ... --to en`: **`Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt`** — 1543 cues, 0 missing, context+brief built from subtitle text.
-- `translate ... --to zh-Hans`: **`Gor`ko_2013_BDRip_by_Dalemake.ru.zh-Hans.srt`** — 1543 cues, 0 missing, 57 long lines flagged.
-- `mux` / `burn`: final MKV delivery with soft or burned-in tracks; source untouched.
+- `generate --from ru` (default GigaAM v4): **`Gor`ko_2013_BDRip_by_Dalemake.ru.srt`** — 1,690 dialogue cues; golden benchmark 90.4% GREEN.
+- `mux`: **`Gor`ko_2013_BDRip_by_Dalemake.ru.mkv`** — source copy with `SubtitleMe Russian` soft subtitle track (default); source untouched.
+- Old Whisper-era translations/burned MKVs and local caches were cleaned up; regenerate with `translate`/`burn` as needed.
 
 Details and earlier findings (including the 3:50–4:20 whole-film Whisper-loop fix): [docs/toy-run.md](docs/toy-run.md), [docs/development.md](docs/development.md).

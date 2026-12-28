@@ -1,7 +1,7 @@
 {
   "version": 2,
   "media_env": "SUBTITLEME_TEST_MEDIA",
-  "default_media": "Gor`ko_2013_BDRip_by_Dalemake.mkv",
+  "default_media": "golden/Gor`ko_2013_BDRip_by_Dalemake.mkv",
   "wav_dir": "tests/pipeline-a/wav",
   "cases": [
     {

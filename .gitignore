@@ -21,3 +21,5 @@ __pycache__/
 # local secrets (never commit)
 .env
 tests/pipeline-a/wav/
+# golden media + handwritten reference kept locally
+/golden/

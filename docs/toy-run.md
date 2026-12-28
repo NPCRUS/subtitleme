@@ -1,6 +1,6 @@
 # Toy film dry run (RU → EN)
 
-Input: `Gor`ko_2013_BDRip_by_Dalemake.mkv` in the repo root.
+Input: `golden/Gor`ko_2013_BDRip_by_Dalemake.mkv` (local gitignored golden media; historical Whisper-era notes below; old local artifacts/caches were cleaned on Dec 28, current outputs are GigaAM-based `.ru.srt` + muxed `.ru.mkv`).
 
 Probed facts: Matroska, 1:40:43, two streams — MPEG-4 video, AC3 5.1 audio, **no subtitles**, no language tags. Original language is Russian, so the run uses `--from ru`.
 
@@ -8,13 +8,13 @@ Probed facts: Matroska, 1:40:43, two streams — MPEG-4 video, AC3 5.1 audio, **
 
 ```sh
 # A. audio -> refined original-language dialogue-only SRT
-./subtitleme generate 'Gor`ko_2013_BDRip_by_Dalemake.mkv' --from ru
+./subtitleme generate 'golden/Gor`ko_2013_BDRip_by_Dalemake.mkv' --from ru
 
 # B. existing source SRT -> target-language SRT (context + target brief built from subtitle text)
 ./subtitleme translate 'Gor`ko_2013_BDRip_by_Dalemake.ru.srt' --to en
 
 # C. delivery
-./subtitleme mux 'Gor`ko_2013_BDRip_by_Dalemake.mkv' 'Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt' --lang en
+./subtitleme mux 'golden/Gor`ko_2013_BDRip_by_Dalemake.mkv' 'Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt' --lang en
 ```
 
 `generate --dry-run` is now a **source-language preview** (sampled audio windows -> refined original-language subtitles, burned-in source clips + report). A cold run of the separated commands (Dec 27, real DeepSeek) completed:
@@ -23,7 +23,7 @@ Probed facts: Matroska, 1:40:43, two streams — MPEG-4 video, AC3 5.1 audio, **
 - **translate** (`Gor...ru.srt --to en`, 2m39s): parsed 1366 cues as-is; source context 17,603 B + brief 9,058 B built purely from the subtitle text; 1366 English cues, 0 missing, 26 long flagged; wrote **`Gor`ko_2013_BDRip_by_Dalemake.ru.en.srt`**. The old 3:50–4:20 section is naturally present (`Tanya, get me some Russian diamond.`, `I thought we were having champagne today.`, `You thought wrong.`, `We gotta drink to the reunion right away!`, `Take off your glasses, I'm telling you.`).
 - **mux** (~2 s per step): final **`Gor`ko_2013_BDRip_by_Dalemake.en.mkv`** has video + AC3 + `subrip` `eng` track "SubtitleMe English" (default) + `subrip` `rus` track "SubtitleMe Russian" (selectable, non-default); source untouched (2 streams). The older `.en.{srt,mkv}` from the previous combined pipeline were removed.
 
-Work caches: `.tmp/toy-new/work/` (generate) and `.subtitleme/translate/Gor...ru-en/` (translate; default work dir is beside the input SRT).
+Work caches from these historical runs were later cleaned up.
 
 ### Confidence-aware refinement fix (Dec 27, cached ASR)
 
@@ -46,7 +46,7 @@ The sections below document the earlier combined-pipeline runs (Dec 26) that est
 ## Earlier combined-pipeline dry run (superseded CLI)
 
 ```sh
-./subtitleme 'Gor`ko_2013_BDRip_by_Dalemake.mkv' \
+./subtitleme 'golden/Gor`ko_2013_BDRip_by_Dalemake.mkv' \
   --from ru --to en --dry-run \
   --work-dir .tmp/toy-real-dry
 ```
@@ -117,7 +117,7 @@ Pairs from `final.json` / `samples.srt`:
 Command (reusing cached analysis / ASR windows when present):
 
 ```sh
-./subtitleme 'Gor`ko_2013_BDRip_by_Dalemake.mkv' --from ru --to en --work-dir .tmp/toy-real-full
+./subtitleme 'golden/Gor`ko_2013_BDRip_by_Dalemake.mkv' --from ru --to en --work-dir .tmp/toy-real-full
 ```
 
 Outputs in repo root:
